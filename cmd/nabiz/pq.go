@@ -116,13 +116,13 @@ func probePQ(ctx context.Context, rawURL, mode string, cfg *tls.Config) (PQRepor
 	r := PQReport{Mode: mode, Status: "unknown", Note: "No verified handshake; endpoint capability unknown."}
 	if rawURL == "" {
 		r.Status = "not_configured"
-		r.Note = "NABIZ_WEBHOOK_URL is not configured; no endpoint tested."
+		r.Note = "Selected endpoint is not configured; no endpoint tested."
 		return r, 1
 	}
 	u, err := url.Parse(rawURL)
 	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.Fragment != "" {
 		r.Status = "invalid_config"
-		r.Note = "Invalid HTTPS webhook configuration."
+		r.Note = "Invalid TLS endpoint configuration."
 		return r, 1
 	}
 	port := u.Port()
@@ -152,7 +152,7 @@ func probePQ(ctx context.Context, rawURL, mode string, cfg *tls.Config) (PQRepor
 			r.ChainSignatures = append(r.ChainSignatures, cert.SignatureAlgorithm.String())
 		}
 	}
-	r.Note = "Certificate algorithms are reported separately; hybrid key exchange does not establish fully quantum-resistant authentication. No webhook message sent."
+	r.Note = "Certificate algorithms are reported separately; hybrid key exchange does not establish fully quantum-resistant authentication. No application message sent."
 	if r.Hybrid {
 		r.Status = "hybrid"
 		return r, 0
@@ -166,7 +166,10 @@ func probePQ(ctx context.Context, rawURL, mode string, cfg *tls.Config) (PQRepor
 }
 
 func runPQ(ctx context.Context, mode string, asJSON bool) int {
-	r, code := probePQ(ctx, os.Getenv("NABIZ_WEBHOOK_URL"), mode, pqTLSConfig(mode, nil))
+ return runPQURL(ctx,mode,asJSON,os.Getenv("NABIZ_WEBHOOK_URL"))
+}
+func runPQURL(ctx context.Context,mode string,asJSON bool,raw string)int{
+	r, code := probePQ(ctx, raw, mode, pqTLSConfig(mode, nil))
 	if asJSON {
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")

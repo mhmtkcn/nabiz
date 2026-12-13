@@ -1,0 +1,5 @@
+{
+  "enabled": false,
+  "dry_run": true,
+  "critical_percent": 95
+}

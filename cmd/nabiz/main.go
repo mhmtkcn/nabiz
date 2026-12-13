@@ -26,7 +26,7 @@ import (
 	"time"
 )
 
-const version = "0.1.0-pq-dev"
+const version = "0.3.0-dev"
 
 type Config struct {
 	IntervalSeconds int                `json:"interval_seconds"`
@@ -41,10 +41,23 @@ type Config struct {
 	WebhookFormat   string             `json:"webhook_format"`
 	JournalCleanup  bool               `json:"journal_cleanup"`
 	PQMode          string             `json:"pq_mode"`
+	StateDir string `json:"state_dir"`
+	ForecastHours int `json:"forecast_hours"`
+	RequiredMounts []string `json:"require_mounts"`
+	CleanupDryRun bool `json:"cleanup_dry_run"`
+	HeartbeatSeconds int `json:"heartbeat_seconds"`
+	HardwareSeconds int `json:"hardware_seconds"`
+	SmartDevices []string `json:"smart_devices"`
+	Thermal bool `json:"thermal"`
+	ECC bool `json:"ecc"`
+	GPU bool `json:"gpu"`
+	GrowthDirs []string `json:"growth_dirs"`
+	GrowthMiBHour float64 `json:"growth_mib_hour"`
+	PrometheusFile string `json:"prometheus_file"`
 }
 
 func defaults() Config {
-	return Config{60, 80, 95, 75, 3, 3600, []string{"/"}, map[string]float64{}, nil, "slack", false, "preferred"}
+	return Config{IntervalSeconds:60, Warning:80, Critical:95, Recovery:75, WarningSamples:3, ReminderSeconds:3600, Disks:[]string{"/"}, Interfaces:map[string]float64{}, WebhookFormat:"slack", PQMode:"preferred", ForecastHours:24, CleanupDryRun:true, HeartbeatSeconds:60, HardwareSeconds:300, GrowthMiBHour:1024}
 }
 func loadConfig(path string) (Config, error) {
 	c := defaults()
@@ -80,6 +93,9 @@ func loadConfig(path string) (Config, error) {
 		}
 		seen[p] = true
 	}
+	if c.ForecastHours < 0 || c.ForecastHours > 168 {return c, errors.New("forecast_hours must be 0 through 168")}
+	if c.StateDir != "" && (!filepath.IsAbs(c.StateDir) || filepath.Clean(c.StateDir)!=c.StateDir) {return c,errors.New("invalid state_dir")}
+	for _,p:=range c.RequiredMounts {if !seen[p]{return c,errors.New("require_mounts must be included in disks")}}
 	for n, v := range c.Interfaces {
 		if n == "" || n == "." || n == ".." || strings.ContainsAny(n, "/\\\x00\n\r") || v <= 0 || math.IsNaN(v) || math.IsInf(v, 0) {
 			return c, errors.New("invalid interface or bandwidth")
@@ -90,6 +106,7 @@ func loadConfig(path string) (Config, error) {
 			return c, errors.New("invalid systemd service name")
 		}
 	}
+	if e:=validateExtensions(c);e!=nil{return c,e}
 	return c, nil
 }
 
@@ -98,6 +115,10 @@ type Metric struct {
 	Percent *float64 `json:"percent,omitempty"`
 	Fault   string   `json:"fault,omitempty"`
 	Detail  string   `json:"detail,omitempty"`
+	Advisory string `json:"advisory,omitempty"`
+	AdvisoryDetail string `json:"advisory_detail,omitempty"`
+	Value *float64 `json:"value,omitempty"`
+	Unit string `json:"unit,omitempty"`
 }
 
 func pct(n string, v float64) Metric { return Metric{Name: n, Percent: &v} }
@@ -236,6 +257,7 @@ type Sampler struct {
 	prev  cpu
 	cpuOK bool
 	nets  map[string]netSample
+	links map[string]linkCounters
 }
 
 func (s *Sampler) sample(ctx context.Context) []Metric {
@@ -259,7 +281,19 @@ func (s *Sampler) sample(ctx context.Context) []Metric {
 		s.cpuOK = true
 	}
 	out = append(out, memoryRead()...)
+	out = append(out, pressureMetrics()...)
 	for _, p := range s.c.Disks {
+		missing:=false
+		for _,required:=range s.c.RequiredMounts {
+			if p==required {
+				ok,e:=mountPresent(p)
+				if e!=nil||!ok {missing=true}
+			}
+		}
+		if missing {
+			out=append(out,fault("disk:"+p,errors.New("required mount not confirmed")),fault("inodes:"+p,errors.New("required mount not confirmed")))
+			continue
+		}
 		out = append(out, diskRead(p)...)
 	}
 	keys := make([]string, 0, len(s.c.Interfaces))
@@ -267,7 +301,16 @@ func (s *Sampler) sample(ctx context.Context) []Metric {
 		keys = append(keys, n)
 	}
 	sort.Strings(keys)
+	if s.links==nil{s.links=map[string]linkCounters{}}
 	for _, n := range keys {
+		counters,e:=readLinkCounters(n)
+		if e!=nil {
+			delete(s.links,n)
+			out=append(out,Metric{Name:"net:"+n+":counters",Detail:"network errors/drops unavailable"})
+		}else{
+			out=append(out,linkIssues(n,s.links[n],counters)...)
+			s.links[n]=counters
+		}
 		link := "link:" + n
 		b, e := os.ReadFile(filepath.Join("/sys/class/net", n, "operstate"))
 		if e != nil {
@@ -341,6 +384,9 @@ func (t *Tracker) observe(m Metric, now time.Time) *Event {
 	case m.Fault != "":
 		next = "CRITICAL"
 		s.samples = 0
+	case m.Advisory != "":
+		next="WARNING"
+		s.samples=0
 	case m.Percent == nil:
 		if m.Detail == "up" || m.Detail == "active" {
 			next = "OK"
@@ -387,6 +433,9 @@ func (e Event) message() string {
 	if m.Percent != nil {
 		v = fmt.Sprintf("%.1f%%", *m.Percent)
 	}
+	if m.Value!=nil{v=fmt.Sprintf("%.2f %s",*m.Value,m.Unit)}
+	if m.Advisory!="" {v=m.Advisory}
+	if m.AdvisoryDetail!="" {v+="; "+m.AdvisoryDetail}
 	if m.Fault != "" {
 		v = m.Fault
 	}
@@ -444,47 +493,29 @@ func (n Notifier) send(ctx context.Context, e Event) error {
 	return nil
 }
 
-// Cleanup is intentionally limited to archived systemd journals and only
-// attempted for the filesystem that contains /var/log/journal. Never rotate.
-func cleanup(ctx context.Context, m Metric) (string, error) {
-	if os.Geteuid() != 0 {
-		return "", errors.New("journal cleanup requires explicit root invocation")
-	}
-	p := strings.TrimPrefix(m.Name, "disk:")
-	var a, b syscall.Stat_t
-	if err := syscall.Stat(p, &a); err != nil {
-		return "", err
-	}
-	if err := syscall.Stat("/var/log/journal", &b); err != nil {
-		return "", err
-	}
-	if a.Dev != b.Dev {
-		return "", errors.New("journal directory is on another filesystem")
-	}
-	o, e := command(ctx, "journalctl", "--directory=/var/log/journal", "--vacuum-time=14d")
-	if e != nil {
-		return "", fmt.Errorf("journal vacuum failed: %w", e)
-	}
-	return o, nil
-}
-
 func run() int {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "Usage: nabiz check|watch|pq|version [-config path] [-json]")
+		fmt.Fprintln(os.Stderr, "Usage: nabiz check|doctor|watch|pq|remediate|version [-config path] [-json]")
 		return 1
 	}
 	mode := os.Args[1]
+	if mode=="remediate"{
+		if len(os.Args)!=2{return 1}
+		ctx,stop:=signal.NotifyContext(context.Background(),os.Interrupt,syscall.SIGTERM);defer stop()
+		return runRemediation(ctx)
+	}
 	if mode == "version" {
 		fmt.Println(version)
 		return 0
 	}
-	if mode != "check" && mode != "watch" && mode != "pq" {
+	if mode != "check" && mode != "doctor" && mode != "watch" && mode != "pq" {
 		fmt.Fprintln(os.Stderr, "unknown command")
 		return 1
 	}
 	fs := flag.NewFlagSet(mode, flag.ContinueOnError)
 	path := fs.String("config", "", "JSON config path")
 	asJSON := fs.Bool("json", false, "JSON output (check or pq)")
+	pqEndpoint:=fs.String("endpoint","webhook","pq endpoint: webhook, heartbeat or smtp")
 	if fs.Parse(os.Args[2:]) != nil || fs.NArg() != 0 || mode == "watch" && *asJSON {
 		return 1
 	}
@@ -496,36 +527,51 @@ func run() int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if mode == "pq" {
-		return runPQ(ctx, c.PQMode, *asJSON)
+		raw:=os.Getenv("NABIZ_WEBHOOK_URL")
+		switch *pqEndpoint{
+		case "webhook":
+		case "heartbeat":raw=os.Getenv("NABIZ_HEARTBEAT_URL")
+		case "smtp":raw="";if addr:=os.Getenv("NABIZ_SMTP_ADDR");addr!=""{raw="https://"+addr}
+		default:log.Print("unknown PQ endpoint");return 1
+		}
+		return runPQURL(ctx,c.PQMode,*asJSON,raw)
 	}
+	if *pqEndpoint!="webhook"{log.Print("endpoint applies only to pq");return 1}
 	s := Sampler{c: c, nets: map[string]netSample{}}
+	extra:=Extras{}
 	host, e := os.Hostname()
 	if e != nil {
 		host = "unknown"
 	}
-	if mode == "check" { // two samples, no changes, no notifications
+	if mode == "check" || mode == "doctor" { // two samples, no changes, no notifications
 		s.sample(ctx)
 		select {
 		case <-ctx.Done():
 			return 1
 		case <-time.After(time.Second):
 		}
-		metrics := s.sample(ctx)
+		metrics := append(s.sample(ctx),extra.sample(ctx,c)...)
 		code := 0
 		for _, m := range metrics {
-			if m.Fault != "" || m.Percent != nil && *m.Percent >= c.Warning {
+			if m.Fault != "" || m.Advisory!="" || m.Percent != nil && *m.Percent >= c.Warning {
 				code = 2
 			}
 			if !*asJSON {
 				fmt.Println((Event{host, "CHECK", m, time.Now()}).message())
 			}
 		}
+		var report any=metrics
+		if mode=="doctor" {
+			p:=topMemory()
+			if *asJSON {report=struct{Metrics []Metric `json:"metrics"`; TopRSS []Process `json:"top_rss"`}{metrics,p}} else {
+				fmt.Println("Largest visible process RSS (not proof of causation):")
+				for _,v:=range p{fmt.Printf("  PID %d %-16s %d KiB\n",v.PID,v.Name,v.RSSKiB)}
+			}
+		}
 		if *asJSON {
 			enc := json.NewEncoder(os.Stdout)
 			enc.SetIndent("", "  ")
-			if enc.Encode(metrics) != nil {
-				return 1
-			}
+			if enc.Encode(report) != nil {return 1}
 		}
 		return code
 	}
@@ -534,56 +580,70 @@ func run() int {
 		log.Print(e)
 		return 1
 	}
-	if n.u == "" {
-		log.Print("no webhook configured; alerts are local only")
-	}
-	if c.JournalCleanup && os.Geteuid() != 0 {
-		log.Print("journal_cleanup enabled but watch is not root; refusing to start")
+	mail,e:=newMailer(c.PQMode);if e!=nil{log.Print(e);return 1}
+	heartbeat,e:=newHeartbeat(c.PQMode,c.HeartbeatSeconds);if e!=nil{log.Print(e);return 1}
+	snmp,e:=newSNMP(c.PQMode);if e!=nil{log.Print(e);return 1}
+	if n.u==""&&mail==nil&&snmp==nil{log.Print("no alert destination configured; alerts are local only")}
+	if c.StateDir==""{c.StateDir=os.Getenv("STATE_DIRECTORY")}
+	if c.JournalCleanup && !c.CleanupDryRun {
+		log.Print("watch cannot perform destructive cleanup; use the separate root remediation timer")
 		return 1
 	}
+	spool,e:=openSpool(c.StateDir,endpointKey(n.u,mail,snmp))
+	if e!=nil{log.Printf("cannot open state: %v",e);return 1}
+	defer spool.close()
+	if c.StateDir==""{log.Print("state is in memory; restart loses undelivered alerts and cooldown")}
 	t := Tracker{c: c, states: map[string]state{}, host: host}
-	lastCleanup := time.Time{}
-	pending := map[string]Event{}
+	forecast:=Forecast{}
+	lastRemediationReport:=time.Time{}
+	persist:=func()bool{if err:=spool.save();err!=nil{log.Printf("state persistence failed: %v",err);return false};return true}
 	emit := func(ev Event) {
 		log.Print(ev.message())
-		key := ev.Metric.Name
-		if ev.Level == "REMEDIATION" {
-			key += "/remediation"
+		if n.u!=""||mail!=nil||snmp!=nil {
+			if spool.enqueue(ev){log.Print("notification queue full; oldest undelivered event dropped")}
+			persist()
 		}
-		pending[key] = ev
 	}
 	for {
-		for _, m := range s.sample(ctx) {
-			ev := t.observe(m, time.Now())
-			if ev != nil {
-				emit(*ev)
-				if c.JournalCleanup && ev.Level == "CRITICAL" && m.Percent != nil && strings.HasPrefix(m.Name, "disk:") && time.Since(lastCleanup) >= time.Hour {
-					lastCleanup = time.Now()
-					o, err := cleanup(ctx, m)
-					detail := "journal vacuum completed: " + o
-					for _, measured := range diskRead(strings.TrimPrefix(m.Name, "disk:")) {
-						if measured.Name == m.Name && measured.Percent != nil {
-							detail += fmt.Sprintf("; disk now %.1f%%", *measured.Percent)
-						}
-					}
-					if err != nil {
-						detail = "journal vacuum failed or skipped: " + err.Error()
-					}
-					emit(Event{host, "REMEDIATION", Metric{Name: m.Name, Detail: detail}, time.Now().UTC()})
+		metrics:=append(s.sample(ctx),extra.sample(ctx,c)...)
+		if c.ForecastHours>0 {
+			for _,m:=range metrics{
+				if strings.HasPrefix(m.Name,"disk:")||strings.HasPrefix(m.Name,"inodes:"){
+					path:=strings.SplitN(m.Name,":",2)[1]
+					id:=""
+					if m.Fault==""{id=diskIdentity(path)}
+					metrics=append(metrics,forecast.observe(m,time.Now(),c.ForecastHours,id))
 				}
 			}
-		} // bounded retry queue: latest health event and remediation per metric
-		// Limit delivery time per sampling cycle; keep unsent latest events.
-		deliveryCtx, cancelDelivery := context.WithTimeout(ctx, 10*time.Second)
-		for k, ev := range pending {
-			if deliveryCtx.Err() != nil {
-				break
+		}
+		for _, m := range metrics {
+			ev := t.observe(m, time.Now())
+			if ev == nil {continue}
+			emit(*ev)
+			if c.JournalCleanup && ev.Level=="CRITICAL" && m.Percent!=nil && strings.HasPrefix(m.Name,"disk:") && time.Since(spool.data.LastCleanup)>=time.Hour{
+				spool.data.LastCleanup=time.Now()
+				detail:="dry run: would evaluate archived systemd journal cleanup; no files changed"
+
+				persist()
+				emit(Event{host,"REMEDIATION",Metric{Name:m.Name,Detail:detail},time.Now().UTC()})
 			}
-			if err := n.send(deliveryCtx, ev); err != nil {
-				log.Printf("notification retry pending: %v", err)
-			} else {
-				delete(pending, k)
-			}
+		}
+		if result,ok:=readRemediationResult();ok&&result.At.After(lastRemediationReport){
+			lastRemediationReport=result.At
+			if result.Attempted||result.Code!=0{emit(Event{host,"REMEDIATION",Metric{Name:"journal:helper",Detail:fmt.Sprintf("helper exit %d: %s",result.Code,result.Detail)},result.At})}
+		}
+		if c.PrometheusFile!=""{
+			if e:=writePrometheus(c.PrometheusFile,metrics,time.Now(),c);e!=nil{log.Printf("metrics export failed: %v",e)}
+		}
+		heartbeat.tick(ctx)
+		// FIFO at-least-once delivery. Stop on first failure to preserve ordering.
+		deliveryCtx,cancelDelivery:=context.WithTimeout(ctx,10*time.Second)
+		for len(spool.data.Pending)>0 && deliveryCtx.Err()==nil {
+			if err:=n.send(deliveryCtx,spool.data.Pending[0]);err!=nil{log.Printf("notification retry pending: %v",err);break}
+			if err:=mail.send(deliveryCtx,spool.data.Pending[0]);err!=nil{log.Printf("SMTP retry pending: %v",err);break}
+			if err:=snmp.send(deliveryCtx,spool.data.Pending[0]);err!=nil{log.Printf("SNMP retry pending: %v",err);break}
+			spool.ack()
+			if !persist(){break}
 		}
 		cancelDelivery()
 		select {
