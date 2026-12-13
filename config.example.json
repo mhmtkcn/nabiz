@@ -25,5 +25,6 @@
   "gpu": false,
   "growth_dirs": [],
   "growth_mib_hour": 1024,
-  "prometheus_file": ""
+  "prometheus_file": "",
+  "notification_routes": {}
 }

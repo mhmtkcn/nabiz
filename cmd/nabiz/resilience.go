@@ -26,6 +26,7 @@ type spoolState struct {
  Endpoint string `json:"endpoint"`
  Pending []Event `json:"pending"`
  LastCleanup time.Time `json:"last_cleanup"`
+ Delivery DeliveryStatus `json:"delivery"`
 }
 type Spool struct {
  path string

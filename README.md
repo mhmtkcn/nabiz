@@ -4,7 +4,7 @@
 
 *Nabız* means pulse in Turkish. Hekim is the physician; NABIZ watches the vital signs. An independent Linux health watchdog in Mehmet Akcin's Turkish infrastructure software family.
 
-Experimental v0.3.0-dev (CI and production validation required). Single Go binary, standard library only, no central server, no vendor telemetry; explicitly configured alert and heartbeat destinations only. Not a replacement for external monitoring.
+Experimental v0.4.0-dev (CI and production validation required). Single Go binary, standard library only, no central server, no vendor telemetry; explicitly configured alert and heartbeat destinations only. Not a replacement for external monitoring.
 
 ## Quick start
 
@@ -29,11 +29,37 @@ Default thresholds: warning 80% for 3 consecutive observations, critical 95% on 
 
 ## Notifications
 
-Set `NABIZ_WEBHOOK_URL` to an administrator-controlled HTTPS webhook. `webhook_format` is `slack` (text payload) or `json` (structured event). No redirects; timeouts; secrets not logged. With no webhook, output is local only. Failed delivery retries an ordered FIFO of up to 256 events, coalescing adjacent same-metric reminders. Overflow drops the oldest event and logs the loss. The supplied systemd unit uses a private persistent state directory; manual watch runs are in memory unless state_dir is configured or STATE_DIRECTORY is set. State is atomically written and synced before delivery and after acknowledgments; delivery is at least once, so duplicates are possible. A disk write failure is logged and delivery can still be attempted; the durable guarantee is then lost. When multiple alert destinations are configured, each event is acknowledged only after all accept it; retries can duplicate earlier deliveries and one failed destination can delay others. A changed alert destination refuses to load the previous queue; archive state.json before switching. Metric alert thresholds and prediction history reset on restart. Local logs retain all emitted transitions subject to system log retention. Generic JSON is not a native Teams connector. The agent cannot alert if the host itself loses power or connectivity; use external heartbeat monitoring. Sampling can also be delayed by slow filesystem or service queries; avoid remote or unhealthy mounts. Not a hard real-time monitor.
+Configure any combination of Slack, Teams Workflows, generic JSON, SMTP email, and SNMPv3. Every destination has its own bounded persistent FIFO (256 events), retry budget and delivery status. A failed Slack endpoint cannot block SNMP or email. Deliveries start concurrently with a maximum ten-second budget per channel per sampling cycle and a 30-second minimum retry delay after failure. Slow sampling or filesystem calls can still delay all work; this is not a hard real-time monitor. No vendor telemetry, no central controller, no listener.
+
+HTTPS URLs (store in the protected environment file):
+- NABIZ_SLACK_URL: Slack incoming webhook, text-only payload.
+- NABIZ_TEAMS_URL: Teams Workflows webhook configured to accept Adaptive Cards without a separate bearer token.
+- NABIZ_JSON_URL: structured Event JSON.
+- Legacy NABIZ_WEBHOOK_URL and webhook_format still work; do not configure the same channel twice.
+
+Email and SNMP settings are below. Each channel receives WARNING, CRITICAL, RECOVERED and REMEDIATION by default. Optional routing in JSON, for example:
+
+```json
+{"notification_routes":{"slack":["WARNING","CRITICAL","RECOVERED","REMEDIATION"],"email":["CRITICAL","RECOVERED"],"snmp":["CRITICAL","RECOVERED"]}}
+```
+
+An omitted channel receives all levels; an empty array suppresses its automatic notifications. Route by event level, not by a guessed root cause. Explicit test messages bypass routing and do not modify incident state or queues.
+
+```sh
+nabiz notify test --channel slack --config /etc/nabiz/config.json
+nabiz notify test --channel snmp --config /etc/nabiz/config.json
+nabiz notify test --channel all --config /etc/nabiz/config.json
+nabiz notify status --json --config /etc/nabiz/config.json
+nabiz pq -endpoint teams -config /etc/nabiz/config.json
+```
+
+Run with the same protected configuration/environment as the service. Status reads atomic disk snapshots without taking the writer lock; run with permission to read the private state directory and set state_dir explicitly if outside systemd. In-memory runs have no durable status snapshot. A successful test means transport accepted the request (or trap utility exited successfully), not a person received it. Test sends an actual labeled message to the configured destination. Test/status do not reveal endpoint URLs or credentials.
+
+The systemd unit uses private persistent state; manual watch runs are in memory unless state_dir or STATE_DIRECTORY is set. Each queue uses atomic writes and fsync; delivery is at least once, so duplicates are possible. Overflow drops oldest and logs loss; persistence failures are logged, but monitoring continues. If a destination changes, its old queue is not replayed to the new endpoint; that channel is disabled until the administrator archives/reconciles its notify-CHANNEL/state.json (stop agent first). Other channels continue. On upgrade from v0.3 with existing shared state, retain original endpoint settings for migration: queued events replay to original destinations only, old state is archived, duplicates are possible if interrupted. A mismatched legacy fingerprint or unsafe migration requires manual reconciliation. Alert debouncing and prediction history still reset on restart. Local logs retain transitions subject to retention. Use an external heartbeat receiver for power/network loss.
 
 ## Post-quantum transport
 
-`pq_mode` defaults to `preferred`. All modes require TLS 1.3 and normal certificate/hostname verification. The client explicitly offers X25519MLKEM768, SecP256r1MLKEM768 and SecP384r1MLKEM1024. `preferred` allows classical fallback with a local warning on security-state transitions; `strict` offers only these three hybrids and refuses non-hybrid handshakes before sending any HTTP payload; `compatible` permits classical TLS 1.3 silently while still offering hybrids. No TLS 1.2 fallback, redirects, insecure certificate bypass, session resumption or ambient HTTP proxy support. Strict delivery failures are retried under the bounded retry queue; do not rely on a single notification channel for availability. Local warnings remain available even when webhook delivery fails.
+`pq_mode` defaults to `preferred`. All modes require TLS 1.3 and normal certificate/hostname verification. The client explicitly offers X25519MLKEM768, SecP256r1MLKEM768 and SecP384r1MLKEM1024. `preferred` allows classical fallback with a local warning and a routed security event on observed security-state transitions (HTTPS and implicit TLS SMTP); `strict` offers only these three hybrids and refuses non-hybrid handshakes before sending any HTTP payload; `compatible` permits classical TLS 1.3 silently while still offering hybrids. No TLS 1.2 fallback, redirects, insecure certificate bypass, session resumption or ambient HTTP proxy support. Strict delivery failures are retried under the bounded retry queue; do not rely on a single notification channel for availability. Local warnings remain available even when webhook delivery fails. Preferred-mode PQ events are buffered in memory until the next sampling cycle; strict handshake failures are not interpreted as proof of a classical-only server.
 
 ```sh
 export NABIZ_WEBHOOK_URL='https://your-configured-endpoint.example/webhook'
@@ -110,10 +136,12 @@ Optional environment variables NABIZ_SMTP_ADDR (host:port, typically 465), NABIZ
 
 ### SNMPv3 informs (explicit classical exception)
 
-Optional Net-SNMP snmpinform utility, SNMPv3 authPriv with SHA-256 and AES, administrator-assigned numeric trap and message OIDs (leading dot). Configure NABIZ_SNMP_TARGET (host:port), NABIZ_SNMP_USER, NABIZ_SNMP_TRAP_OID, NABIZ_SNMP_MESSAGE_OID, NABIZ_SNMP_CONFIG_DIR, and NABIZ_SNMP_ALLOW_CLASSICAL=1. Use a private snmp.conf with defAuthPassphrase and defPrivPassphrase; never pass secrets on the CLI. With DynamicUser, use systemd LoadCredential=snmp.conf:/etc/nabiz/snmp.conf and Environment=NABIZ_SNMP_CONFIG_DIR=%d in a service drop-in. The receiver must support SNMPv3 informs, the selected algorithms, user and OIDs. SNMPv3 is not post-quantum; strict mode rejects configuration of this destination. No silent classical fallback. Real NMS interoperability remains untested.
+Optional Net-SNMP snmpinform utility, SNMPv3 authPriv with SHA-256 and AES, administrator-assigned enterprise base OID (leading dot), or legacy trap and message OIDs. Configure NABIZ_SNMP_TARGET (host:port), NABIZ_SNMP_USER, NABIZ_SNMP_BASE_OID (or legacy NABIZ_SNMP_TRAP_OID plus NABIZ_SNMP_MESSAGE_OID), NABIZ_SNMP_CONFIG_DIR, and NABIZ_SNMP_ALLOW_CLASSICAL=1. Use a private snmp.conf with defAuthPassphrase and defPrivPassphrase; never pass secrets on the CLI. With DynamicUser, use systemd LoadCredential=snmp.conf:/etc/nabiz/snmp.conf and Environment=NABIZ_SNMP_CONFIG_DIR=%d in a service drop-in. The receiver must support SNMPv3 informs, the selected algorithms, user and OIDs. SNMPv3 is not post-quantum; strict mode rejects configuration of this destination. No silent classical fallback. Real NMS interoperability remains untested.
+
+SNMP defaults to acknowledged informs. Optional NABIZ_SNMP_MODE=trap uses fire-and-forget SNMPv3 traps, requiring a unique stable NABIZ_SNMP_ENGINE_ID (hexadecimal 0x-prefixed 5–32 bytes) and corresponding receiver USM configuration, including engine time/boots handling. Do not infer receiver delivery from local trap success. Use informs unless compatibility requires traps. The structured MIB template is in mib/NABIZ-MIB.txt.in: replace @PEN@ with your assigned IANA private enterprise number and @SUBID@ with your allocated positive child arc, and set NABIZ_SNMP_BASE_OID=.1.3.6.1.4.1.PEN.SUBID using those same numbers. No official NABIZ enterprise number is claimed. The schema emits warning, critical, recovery, predicted exhaustion, hardware failure, remediation success/failure/notice, test and observed PQ fallback event codes. RemediationStarted is reserved, not emitted by the latest-result helper. SNMP payloads include host, metric, level, message and UTC timestamp; older single-string OIDs remain supported. Validate the rendered MIB and real NMS configuration before deployment.
 
 ## Remaining roadmap
 
-P0/P1 source implementations are experimental until validated. Next: production-like VM and hardware tests, separate per-destination delivery queues, persistent incident state, configurable per-device thermal limits, richer SMART/EDAC deltas, HTTP service checks, and DNS/NTP/BGP specialization. Post-quantum release signatures remain future work.
+P0/P1 and notification source implementations are experimental until validated. Next: production-like VM and hardware tests, persistent incident state, configurable per-device thermal limits, richer SMART/EDAC deltas, HTTP service checks, and DNS/NTP/BGP specialization. Post-quantum release signatures remain future work.
 
 Apache-2.0. Provided as-is; no warranty.

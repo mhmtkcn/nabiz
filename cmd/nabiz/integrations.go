@@ -6,6 +6,7 @@ import (
  "context"
  "crypto/tls"
  "encoding/json"
+ "encoding/hex"
  "errors"
  "fmt"
  "io"
@@ -22,6 +23,7 @@ import (
  "strings"
  "syscall"
  "time"
+ "unicode/utf8"
 )
 
 // Separate root timer; the unprivileged watchdog cannot request arbitrary actions.
@@ -128,7 +130,7 @@ func(h *Heartbeat) tick(ctx context.Context){
  }else{if h.failed{log.Print("heartbeat delivery recovered")};h.failed=false}
 }
 
-type Mailer struct{addr,host,from,to,user,password,mode string}
+type Mailer struct{addr,host,from,to,user,password,mode string; lastPQ string; observe func(string)}
 func newMailer(mode string)(*Mailer,error){
  addr:=os.Getenv("NABIZ_SMTP_ADDR")
  if addr==""{return nil,nil}
@@ -143,7 +145,14 @@ func(m *Mailer) destination()string{if m==nil{return ""};return m.addr+"|"+m.fro
 func(m *Mailer) send(ctx context.Context,ev Event)error{
  if m==nil{return nil}
  ctx,cancel:=context.WithTimeout(ctx,10*time.Second);defer cancel()
- cfg:=pqTLSConfig(m.mode,func(s tls.ConnectionState){if m.mode=="preferred"&&!isHybrid(s.CurveID){log.Print("SMTP PQ fallback: classical or unknown key exchange")}})
+ cfg:=pqTLSConfig(m.mode,func(s tls.ConnectionState){
+  if m.mode!="preferred"{return}
+  status:="classical";if isHybrid(s.CurveID){status="hybrid"}else if s.CurveID==0{status="unknown"}
+  if status==m.lastPQ{return}
+  if status!="hybrid"{log.Print("SMTP PQ fallback: classical or unknown key exchange")}
+  if m.observe!=nil&&(status!="hybrid"||m.lastPQ!=""){m.observe(status)}
+  m.lastPQ=status
+ })
  cfg.ServerName=m.host
  d:=tls.Dialer{NetDialer:&net.Dialer{Timeout:5*time.Second},Config:cfg}
  conn,e:=d.DialContext(ctx,"tcp",m.addr);if e!=nil{return errors.New("SMTP verified TLS connection failed")}
@@ -176,7 +185,7 @@ func validateExtensions(c Config)error{
  return nil
 }
 
-type SNMP struct{ target,user,trapOID,messageOID,confDir string }
+type SNMP struct{ target,user,trapOID,messageOID,confDir,baseOID,mode,engine string }
 func numericOID(s string)bool{
  if len(s)<3||len(s)>200||!strings.HasPrefix(s,"."){return false}
  parts:=strings.Split(s[1:],".");if len(parts)<2||len(parts)>64{return false}
@@ -191,19 +200,74 @@ func newSNMP(mode string)(*SNMP,error){
  target:="udp:"+net.JoinHostPort(host,port)
  if ip:=net.ParseIP(host);ip!=nil&&ip.To4()==nil{target="udp6:"+net.JoinHostPort(host,port)}else{for _,r:=range host{if !((r>='a'&&r<='z')||(r>='A'&&r<='Z')||(r>='0'&&r<='9')||r=='.'||r=='-'){return nil,errors.New("invalid SNMP host")}}}
  s:=&SNMP{target:target,user:os.Getenv("NABIZ_SNMP_USER"),trapOID:os.Getenv("NABIZ_SNMP_TRAP_OID"),messageOID:os.Getenv("NABIZ_SNMP_MESSAGE_OID"),confDir:os.Getenv("NABIZ_SNMP_CONFIG_DIR")}
- if s.user==""||len(s.user)>32||strings.ContainsAny(s.user,"\r\n\x00")||!numericOID(s.trapOID)||!numericOID(s.messageOID)||!filepath.IsAbs(s.confDir)||filepath.Clean(s.confDir)!=s.confDir{return nil,errors.New("SNMP requires username, administrator-assigned numeric OIDs and private configuration directory")}
+ s.baseOID=os.Getenv("NABIZ_SNMP_BASE_OID")
+ s.mode=os.Getenv("NABIZ_SNMP_MODE");if s.mode==""{s.mode="inform"}
+ s.engine=os.Getenv("NABIZ_SNMP_ENGINE_ID")
+ if s.user==""||len(s.user)>32||strings.ContainsAny(s.user,"\r\n\x00")||!filepath.IsAbs(s.confDir)||filepath.Clean(s.confDir)!=s.confDir{return nil,errors.New("SNMP requires username and private configuration directory")}
+ if s.baseOID!="" {
+  if !validEnterpriseBase(s.baseOID)||s.trapOID!=""||s.messageOID!=""{return nil,errors.New("set assigned SNMP base OID or legacy trap/message OIDs, not both")}
+ }else if !numericOID(s.trapOID)||!numericOID(s.messageOID){return nil,errors.New("SNMP requires assigned base or legacy numeric OIDs")}
+ if s.mode!="inform"&&s.mode!="trap"{return nil,errors.New("SNMP mode must be inform or trap")}
+ if s.mode=="trap"{
+  b,e:=hex.DecodeString(strings.TrimPrefix(s.engine,"0x"));if e!=nil||len(b)<5||len(b)>32||!strings.HasPrefix(s.engine,"0x"){return nil,errors.New("SNMPv3 trap requires a stable 5..32 byte hexadecimal engine ID with 0x prefix")}
+ }else if s.engine!=""{return nil,errors.New("engine ID applies only to trap mode")}
  // Credentials must be in a protected Net-SNMP configuration file, never CLI arguments.
  st,e:=os.Stat(filepath.Join(s.confDir,"snmp.conf"));if e!=nil||!st.Mode().IsRegular()||st.Mode().Perm()&0077!=0{return nil,errors.New("SNMP snmp.conf must be readable and private (0600 or 0400)")}
  return s,nil
 }
-func(s *SNMP) destination()string{if s==nil{return ""};return s.target+"|"+s.user+"|"+s.trapOID+"|"+s.messageOID}
+func validEnterpriseBase(s string)bool{
+ if !numericOID(s)||!strings.HasPrefix(s,".1.3.6.1.4.1."){return false}
+ p:=strings.Split(strings.TrimPrefix(s,".1.3.6.1.4.1."),".")
+ if len(p)!=2{return false}
+ for _,v:=range p{n,e:=strconv.ParseUint(v,10,32);if e!=nil||n==0||strconv.FormatUint(n,10)!=v{return false}}
+ return true
+}
+func eventCode(ev Event)int{
+ if ev.Level=="TEST"{return 9}
+ if ev.Metric.Kind=="pq_downgrade"{return 10}
+ if ev.Level=="REMEDIATION"{
+  if ev.Metric.Kind=="remediation_failed"{return 7}
+  if ev.Metric.Kind=="remediation_succeeded"{return 6}
+  return 8
+ }
+ if ev.Level=="RECOVERED"{return 3}
+ if strings.HasPrefix(ev.Metric.Name,"forecast:")&&ev.Level=="WARNING"{return 4}
+ if ev.Level=="CRITICAL"{
+  for _,prefix:=range []string{"smart:","gpu:","thermal:","ecc:"}{if strings.HasPrefix(ev.Metric.Name,prefix){return 5}}
+  return 2
+ }
+ return 1
+}
+func(s *SNMP) destination()string{
+ if s==nil{return ""}
+ if s.baseOID==""&&s.mode=="inform"{return s.target+"|"+s.user+"|"+s.trapOID+"|"+s.messageOID}
+ return fmt.Sprintf("%q|%q|%q|%q|%q|%q|%q",s.target,s.user,s.trapOID,s.messageOID,s.baseOID,s.mode,s.engine)
+}
+func snmpText(v string,limit int)string{
+ v=strings.Map(func(r rune)rune{if r<32||r==127{return ' '};return r},v)
+ for len(v)>limit{v=v[:len(v)-1];for !utf8.ValidString(v){v=v[:len(v)-1]}}
+ return v
+}
+func(s *SNMP) args(ev Event)[]string{
+ args:=[]string{"-v","3","-l","authPriv","-u",s.user,"-a","SHA-256","-x","AES","-r","0","-t","2"}
+ if s.mode=="trap"{args=append(args,"-e",s.engine)}
+ args=append(args,s.target,"")
+ if s.baseOID==""{return append(args,s.trapOID,s.messageOID,"s",snmpText(ev.message(),1000))}
+ b:=s.baseOID
+ return append(args,b+".0."+strconv.Itoa(eventCode(ev)),
+ b+".1.1.0","s",snmpText(ev.Host,255),
+ b+".1.2.0","s",snmpText(ev.Metric.Name,255),
+ b+".1.3.0","s",snmpText(ev.Level,32),
+ b+".1.4.0","s",snmpText(ev.message(),1000),
+ b+".1.5.0","s",ev.At.UTC().Format(time.RFC3339))
+}
 func(s *SNMP) send(ctx context.Context,ev Event)error{
  if s==nil{return nil}
  c,cancel:=context.WithTimeout(ctx,5*time.Second);defer cancel()
- msg:=strings.ReplaceAll(ev.message(),"\x00","");if len(msg)>1000{msg=msg[:1000]}
- cmd:=exec.CommandContext(c,"/usr/bin/snmpinform","-v","3","-l","authPriv","-u",s.user,"-a","SHA-256","-x","AES","-r","0","-t","2",s.target,"",s.trapOID,s.messageOID,"s",msg)
+ binary:="/usr/bin/snmpinform";if s.mode=="trap"{binary="/usr/bin/snmptrap"}
+ cmd:=exec.CommandContext(c,binary,s.args(ev)...)
  cmd.Env=[]string{"PATH=/usr/bin:/bin","LC_ALL=C","SNMPCONFPATH="+s.confDir,"HOME="+s.confDir}
- if e:=cmd.Run();e!=nil{return errors.New("SNMPv3 inform failed (target omitted)")}
+ if e:=cmd.Run();e!=nil{return errors.New("SNMPv3 notification failed (target omitted)")}
  return nil
 }
 func endpointKey(web string,m *Mailer,s *SNMP)string{

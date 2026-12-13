@@ -86,7 +86,7 @@ func TestConfig(t *testing.T) {
 }
 func TestWebhook(t *testing.T) {
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var m map[string]string
+		var m map[string]any
 		if r.Method != "POST" || json.NewDecoder(r.Body).Decode(&m) != nil || m["text"] == "" {
 			t.Error("invalid message")
 		}
