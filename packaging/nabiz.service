@@ -1,0 +1,24 @@
+[Unit]
+Description=NABIZ infrastructure health watchdog
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/nabiz watch -config /etc/nabiz/config.json
+EnvironmentFile=-/etc/nabiz/webhook.env
+DynamicUser=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+CapabilityBoundingSet=
+Restart=on-failure
+RestartSec=10s
+
+[Install]
+WantedBy=multi-user.target

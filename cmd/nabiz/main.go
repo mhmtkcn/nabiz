@@ -1,174 +1,596 @@
-// nabiz takes a server's pulse: CPU, memory, disk, load, temperature,
-// network links and more. Run it once for a check, or as a small daemon
-// that serves /health and /metrics.
+//go:build linux
+
+// NABIZ is a local, read-only-by-default Linux health watchdog.
 package main
 
 import (
-	"crypto/tls"
+	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
+	"math"
 	"net/http"
+	"net/url"
 	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
-	"sync"
+	"syscall"
 	"time"
-
-	"github.com/mhmtkcn/nabiz/internal/check"
 )
 
-var version = "0.1.0"
+const version = "0.1.0-pq-dev"
 
-func main() {
-	cfg := check.Defaults()
-	var (
-		jsonOut  = flag.Bool("json", false, "print the report as JSON")
-		quiet    = flag.Bool("q", false, "only print problems (one-shot mode)")
-		listen   = flag.String("listen", "", "serve /health and /metrics on this address, e.g. 127.0.0.1:9711")
-		interval = flag.Duration("interval", 15*time.Second, "how often the daemon re-checks")
-		certFile = flag.String("tls-cert", "", "TLS certificate (daemon mode)")
-		keyFile  = flag.String("tls-key", "", "TLS private key (daemon mode)")
-		skip     = flag.String("skip-mounts", "", "comma-separated mount points to ignore; trailing * matches a prefix")
-		showVer  = flag.Bool("version", false, "print version and exit")
-	)
-	limit(&cfg.CPU, "cpu", "CPU busy %")
-	limit(&cfg.IOWait, "iowait", "I/O wait %")
-	limit(&cfg.Load, "load", "5-minute load per core")
-	limit(&cfg.Memory, "mem", "memory used %")
-	limit(&cfg.Swap, "swap", "swap used %")
-	limit(&cfg.Disk, "disk", "disk space used %")
-	limit(&cfg.Inodes, "inodes", "inodes used %")
-	limit(&cfg.Temp, "temp", "hottest sensor °C")
-	limit(&cfg.FileHandles, "fd", "open file handles %")
-	flag.DurationVar(&cfg.CPUWindow, "cpu-window", cfg.CPUWindow, "CPU sampling window")
-	flag.DurationVar(&cfg.MinUptime, "min-uptime", cfg.MinUptime, "warn if uptime is below this (catches surprise reboots); 0 disables")
-	flag.Parse()
+type Config struct {
+	IntervalSeconds int                `json:"interval_seconds"`
+	Warning         float64            `json:"warning_percent"`
+	Critical        float64            `json:"critical_percent"`
+	Recovery        float64            `json:"recovery_percent"`
+	WarningSamples  int                `json:"warning_samples"`
+	ReminderSeconds int                `json:"reminder_seconds"`
+	Disks           []string           `json:"disks"`
+	Interfaces      map[string]float64 `json:"interfaces_mbps"`
+	Services        []string           `json:"services"`
+	WebhookFormat   string             `json:"webhook_format"`
+	JournalCleanup  bool               `json:"journal_cleanup"`
+	PQMode          string             `json:"pq_mode"`
+}
 
-	if *showVer {
-		fmt.Println("nabiz", version)
-		return
-	}
-	if *skip != "" {
-		cfg.SkipMounts = strings.Split(*skip, ",")
-	}
-	host, _ := os.Hostname()
-
-	if *listen == "" {
-		r := check.Run(cfg, host)
-		if *jsonOut {
-			enc := json.NewEncoder(os.Stdout)
-			enc.SetIndent("", "  ")
-			enc.Encode(r)
-		} else {
-			printText(r, *quiet)
+func defaults() Config {
+	return Config{60, 80, 95, 75, 3, 3600, []string{"/"}, map[string]float64{}, nil, "slack", false, "preferred"}
+}
+func loadConfig(path string) (Config, error) {
+	c := defaults()
+	if path != "" {
+		f, e := os.Open(path)
+		if e != nil {
+			return c, e
 		}
-		os.Exit(int(r.Status)) // 0 OK, 1 WARN, 2 CRIT, 3 UNKNOWN — Nagios/Icinga compatible
+		defer f.Close()
+		d := json.NewDecoder(io.LimitReader(f, 1<<20))
+		d.DisallowUnknownFields()
+		if e = d.Decode(&c); e != nil {
+			return c, e
+		}
+		var extra any
+		if d.Decode(&extra) != io.EOF {
+			return c, errors.New("unexpected content after config")
+		}
 	}
-
-	serve(cfg, host, *listen, *interval, *certFile, *keyFile)
+	if c.IntervalSeconds < 5 || c.IntervalSeconds > 3600 || c.WarningSamples < 1 || c.WarningSamples > 100 || c.ReminderSeconds < 60 || c.ReminderSeconds > 604800 || !(0 <= c.Recovery && c.Recovery < c.Warning && c.Warning < c.Critical && c.Critical <= 100) {
+		return c, errors.New("invalid thresholds, interval, sample count or reminder")
+	}
+	if c.WebhookFormat != "slack" && c.WebhookFormat != "json" {
+		return c, errors.New("webhook_format must be slack or json")
+	}
+	if !validPQMode(c.PQMode) {
+		return c, errors.New("pq_mode must be preferred, strict or compatible")
+	}
+	seen := map[string]bool{}
+	for _, p := range c.Disks {
+		if !filepath.IsAbs(p) || filepath.Clean(p) != p || seen[p] {
+			return c, errors.New("disk paths must be unique absolute clean paths")
+		}
+		seen[p] = true
+	}
+	for n, v := range c.Interfaces {
+		if n == "" || n == "." || n == ".." || strings.ContainsAny(n, "/\\\x00\n\r") || v <= 0 || math.IsNaN(v) || math.IsInf(v, 0) {
+			return c, errors.New("invalid interface or bandwidth")
+		}
+	}
+	for _, s := range c.Services {
+		if s == "" || strings.HasPrefix(s, "-") || strings.ContainsAny(s, " \t\n\r\x00/*?[]") {
+			return c, errors.New("invalid systemd service name")
+		}
+	}
+	return c, nil
 }
 
-// limit registers -<name>-warn and -<name>-crit flags.
-func limit(l *check.Limit, name, what string) {
-	flag.Float64Var(&l.Warn, name+"-warn", l.Warn, "warn when "+what+" reaches this")
-	flag.Float64Var(&l.Crit, name+"-crit", l.Crit, "critical when "+what+" reaches this (0 disables)")
+type Metric struct {
+	Name    string   `json:"name"`
+	Percent *float64 `json:"percent,omitempty"`
+	Fault   string   `json:"fault,omitempty"`
+	Detail  string   `json:"detail,omitempty"`
 }
 
-func printText(r check.Report, quiet bool) {
-	fmt.Printf("nabiz %s — %s\n", r.Host, r.Status)
-	for _, c := range r.Results {
-		if quiet && c.Status == check.OK {
+func pct(n string, v float64) Metric { return Metric{Name: n, Percent: &v} }
+func fault(n string, e error) Metric { return Metric{Name: n, Fault: e.Error()} }
+
+type cpu struct{ total, idle uint64 }
+
+func cpuRead() (cpu, error) {
+	b, e := os.ReadFile("/proc/stat")
+	if e != nil {
+		return cpu{}, e
+	}
+	f := strings.Fields(strings.SplitN(string(b), "\n", 2)[0])
+	if len(f) < 5 || f[0] != "cpu" {
+		return cpu{}, errors.New("invalid /proc/stat")
+	}
+	var x cpu
+	for i, s := range f[1:] {
+		if i >= 8 {
+			break
+		}
+		v, e := strconv.ParseUint(s, 10, 64)
+		if e != nil {
+			return x, e
+		}
+		x.total += v
+		if i == 3 || i == 4 {
+			x.idle += v
+		}
+	}
+	return x, nil
+}
+func cpuDelta(a, b cpu) (float64, error) {
+	if b.total <= a.total || b.idle < a.idle || b.idle-a.idle > b.total-a.total {
+		return 0, errors.New("CPU counters unavailable or reset")
+	}
+	return 100 * (1 - float64(b.idle-a.idle)/float64(b.total-a.total)), nil
+}
+func memoryRead() []Metric {
+	b, e := os.ReadFile("/proc/meminfo")
+	if e != nil {
+		return []Metric{fault("memory", e), fault("swap", e)}
+	}
+	m := map[string]uint64{}
+	for _, l := range strings.Split(string(b), "\n") {
+		f := strings.Fields(l)
+		if len(f) >= 2 {
+			v, e := strconv.ParseUint(f[1], 10, 64)
+			if e == nil {
+				m[strings.TrimSuffix(f[0], ":")] = v
+			}
+		}
+	}
+	out := []Metric{}
+	for _, p := range [][3]string{{"memory", "MemTotal", "MemAvailable"}, {"swap", "SwapTotal", "SwapFree"}} {
+		t, tok := m[p[1]]
+		a, aok := m[p[2]]
+		if !tok || !aok || a > t || (t == 0 && p[0] == "memory") {
+			out = append(out, fault(p[0], errors.New("invalid memory counters")))
+		} else if t == 0 {
+			out = append(out, Metric{Name: p[0], Detail: "not configured"})
+		} else {
+			out = append(out, pct(p[0], 100*(1-float64(a)/float64(t))))
+		}
+	}
+	return out
+}
+func diskRead(p string) []Metric {
+	var s syscall.Statfs_t
+	dn, in := "disk:"+p, "inodes:"+p
+	if e := syscall.Statfs(p, &s); e != nil {
+		return []Metric{fault(dn, e), fault(in, e)}
+	}
+	out := []Metric{}
+	if s.Blocks == 0 || s.Bfree > s.Blocks || s.Bavail > s.Bfree {
+		out = append(out, fault(dn, errors.New("invalid filesystem counters")))
+	} else {
+		used := s.Blocks - s.Bfree
+		denom := float64(used) + float64(s.Bavail)
+		if denom == 0 {
+			out = append(out, pct(dn, 100))
+		} else {
+			out = append(out, pct(dn, 100*float64(used)/denom))
+		}
+	}
+	if s.Files == 0 {
+		out = append(out, Metric{Name: in, Detail: "not reported by filesystem"})
+	} else if s.Ffree > s.Files {
+		out = append(out, fault(in, errors.New("invalid inode counters")))
+	} else {
+		out = append(out, pct(in, 100*(1-float64(s.Ffree)/float64(s.Files))))
+	}
+	return out
+}
+
+type netSample struct {
+	rx, tx uint64
+	at     time.Time
+}
+
+func netRead(n string) (netSample, error) {
+	read := func(k string) (uint64, error) {
+		b, e := os.ReadFile(filepath.Join("/sys/class/net", n, "statistics", k))
+		if e != nil {
+			return 0, e
+		}
+		return strconv.ParseUint(strings.TrimSpace(string(b)), 10, 64)
+	}
+	rx, e := read("rx_bytes")
+	if e != nil {
+		return netSample{}, e
+	}
+	tx, e := read("tx_bytes")
+	return netSample{rx, tx, time.Now()}, e
+}
+func netDelta(a, b netSample, mbps float64) (float64, float64, error) {
+	dt := b.at.Sub(a.at).Seconds()
+	if dt <= 0 || b.rx < a.rx || b.tx < a.tx {
+		return 0, 0, errors.New("network counters reset or unavailable")
+	}
+	scale := 800 / (dt * mbps * 1e6)
+	return float64(b.rx-a.rx) * scale, float64(b.tx-a.tx) * scale, nil
+}
+func command(ctx context.Context, name string, args ...string) (string, error) {
+	c, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	b, e := exec.CommandContext(c, name, args...).CombinedOutput()
+	if c.Err() != nil {
+		return "", c.Err()
+	}
+	return strings.TrimSpace(string(b)), e
+}
+
+type Sampler struct {
+	c     Config
+	prev  cpu
+	cpuOK bool
+	nets  map[string]netSample
+}
+
+func (s *Sampler) sample(ctx context.Context) []Metric {
+	out := []Metric{}
+	cur, e := cpuRead()
+	if e != nil {
+		s.cpuOK = false
+		out = append(out, fault("cpu", e))
+	} else {
+		if s.cpuOK {
+			v, e := cpuDelta(s.prev, cur)
+			if e != nil {
+				out = append(out, fault("cpu", e))
+			} else {
+				out = append(out, pct("cpu", v))
+			}
+		} else {
+			out = append(out, Metric{Name: "cpu", Detail: "warming up"})
+		}
+		s.prev = cur
+		s.cpuOK = true
+	}
+	out = append(out, memoryRead()...)
+	for _, p := range s.c.Disks {
+		out = append(out, diskRead(p)...)
+	}
+	keys := make([]string, 0, len(s.c.Interfaces))
+	for n := range s.c.Interfaces {
+		keys = append(keys, n)
+	}
+	sort.Strings(keys)
+	for _, n := range keys {
+		link := "link:" + n
+		b, e := os.ReadFile(filepath.Join("/sys/class/net", n, "operstate"))
+		if e != nil {
+			out = append(out, fault(link, e))
+		} else {
+			state := strings.TrimSpace(string(b))
+			if state == "up" {
+				out = append(out, Metric{Name: link, Detail: "up"})
+			} else if state == "unknown" {
+				out = append(out, Metric{Name: link, Detail: "operstate unknown (common on virtual links)"})
+			} else {
+				out = append(out, fault(link, fmt.Errorf("operstate %s", state)))
+			}
+		}
+		rx, tx := "rx:"+n, "tx:"+n
+		b2, e := netRead(n)
+		if e != nil {
+			delete(s.nets, n)
+			out = append(out, fault(rx, e), fault(tx, e))
 			continue
 		}
-		fmt.Printf("  %-7s %-26s %s\n", c.Status, c.Name, c.Message)
-	}
-}
-
-type daemon struct {
-	mu   sync.RWMutex
-	last check.Report
-}
-
-func serve(cfg check.Config, host, addr string, every time.Duration, cert, key string) {
-	d := &daemon{last: check.Run(cfg, host)}
-	// Checks run on a timer, never per request, so hammering the
-	// endpoint can't turn nabiz itself into a CPU problem.
-	go func() {
-		for range time.Tick(every) {
-			r := check.Run(cfg, host)
-			d.mu.Lock()
-			d.last = r
-			d.mu.Unlock()
+		a, ok := s.nets[n]
+		s.nets[n] = b2
+		if !ok {
+			out = append(out, Metric{Name: rx, Detail: "warming up"}, Metric{Name: tx, Detail: "warming up"})
+			continue
 		}
-	}()
-
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /health", d.health)
-	mux.HandleFunc("GET /metrics", d.metrics)
-	mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/" {
-			http.NotFound(w, r)
-			return
+		r, t, e := netDelta(a, b2, s.c.Interfaces[n])
+		if e != nil {
+			out = append(out, fault(rx, e), fault(tx, e))
+		} else {
+			out = append(out, pct(rx, r), pct(tx, t))
 		}
-		fmt.Fprintln(w, "nabiz", version, "— /health (JSON) · /metrics (Prometheus)")
-	})
-
-	srv := &http.Server{
-		Addr:              addr,
-		Handler:           mux,
-		ReadHeaderTimeout: 5 * time.Second,
-		ReadTimeout:       10 * time.Second,
-		WriteTimeout:      10 * time.Second,
-		IdleTimeout:       60 * time.Second,
-		MaxHeaderBytes:    8 << 10,
-		TLSConfig: &tls.Config{
-			MinVersion: tls.VersionTLS13,
-			// Hybrid post-quantum key exchange first, classical fallback.
-			CurvePreferences: []tls.CurveID{tls.X25519MLKEM768, tls.X25519},
-		},
 	}
-	log.Printf("nabiz %s listening on %s, checking every %s", version, addr, every)
-	var err error
-	if cert != "" && key != "" {
-		err = srv.ListenAndServeTLS(cert, key)
-	} else {
-		err = srv.ListenAndServe()
+	for _, n := range s.c.Services {
+		o, e := command(ctx, "systemctl", "is-active", "--", n)
+		name := "service:" + n
+		if e != nil || o != "active" {
+			out = append(out, fault(name, fmt.Errorf("not confirmed active: %s (%v)", o, e)))
+		} else {
+			out = append(out, Metric{Name: name, Detail: "active"})
+		}
 	}
-	log.Fatal(err)
+	return out
 }
 
-func (d *daemon) snapshot() check.Report {
-	d.mu.RLock()
-	defer d.mu.RUnlock()
-	return d.last
+type Event struct {
+	Host   string    `json:"host"`
+	Level  string    `json:"level"`
+	Metric Metric    `json:"metric"`
+	At     time.Time `json:"at"`
+}
+type state struct {
+	level   string
+	samples int
+	last    time.Time
+}
+type Tracker struct {
+	c      Config
+	states map[string]state
+	host   string
 }
 
-func (d *daemon) health(w http.ResponseWriter, _ *http.Request) {
-	r := d.snapshot()
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", "no-store")
-	if r.Status == check.Crit {
-		w.WriteHeader(http.StatusServiceUnavailable)
+func (t *Tracker) observe(m Metric, now time.Time) *Event {
+	s := t.states[m.Name]
+	if s.level == "" {
+		s.level = "OK"
 	}
-	json.NewEncoder(w).Encode(r)
+	next := s.level
+	switch {
+	case m.Fault != "":
+		next = "CRITICAL"
+		s.samples = 0
+	case m.Percent == nil:
+		if m.Detail == "up" || m.Detail == "active" {
+			next = "OK"
+			s.samples = 0
+		} else {
+			s.samples = 0
+			t.states[m.Name] = s
+			return nil
+		}
+	case *m.Percent >= t.c.Critical:
+		next = "CRITICAL"
+		s.samples = 0
+	case *m.Percent >= t.c.Warning:
+		if s.samples < t.c.WarningSamples {
+			s.samples++
+		}
+		if s.level == "CRITICAL" || s.level == "WARNING" || s.samples >= t.c.WarningSamples {
+			next = "WARNING"
+		}
+	case *m.Percent <= t.c.Recovery:
+		next = "OK"
+		s.samples = 0
+	default:
+		s.samples = 0
+	}
+	level := next
+	if next == "OK" && s.level != "OK" {
+		level = "RECOVERED"
+	}
+	changed := next != s.level
+	reminder := next != "OK" && now.Sub(s.last) >= time.Duration(t.c.ReminderSeconds)*time.Second
+	s.level = next
+	if changed || reminder {
+		s.last = now
+		t.states[m.Name] = s
+		return &Event{t.host, level, m, now.UTC()}
+	}
+	t.states[m.Name] = s
+	return nil
+}
+func (e Event) message() string {
+	m := e.Metric
+	v := m.Detail
+	if m.Percent != nil {
+		v = fmt.Sprintf("%.1f%%", *m.Percent)
+	}
+	if m.Fault != "" {
+		v = m.Fault
+	}
+	return fmt.Sprintf("NABIZ %s | %s | %s | %s", e.Level, e.Host, m.Name, v)
 }
 
-func (d *daemon) metrics(w http.ResponseWriter, _ *http.Request) {
-	r := d.snapshot()
-	w.Header().Set("Content-Type", "text/plain; version=0.0.4")
-	fmt.Fprintln(w, "# HELP nabiz_status Overall status: 0 ok, 1 warn, 2 crit, 3 unknown.")
-	fmt.Fprintln(w, "# TYPE nabiz_status gauge")
-	fmt.Fprintf(w, "nabiz_status %d\n", r.Status)
-	fmt.Fprintln(w, "# HELP nabiz_check_value Measured value of each check.")
-	fmt.Fprintln(w, "# TYPE nabiz_check_value gauge")
-	for _, c := range r.Results {
-		fmt.Fprintf(w, "nabiz_check_value{check=%q,unit=%q} %g\n", c.Name, c.Unit, c.Value)
-	}
-	fmt.Fprintln(w, "# HELP nabiz_check_status Status of each check: 0 ok, 1 warn, 2 crit, 3 unknown.")
-	fmt.Fprintln(w, "# TYPE nabiz_check_status gauge")
-	for _, c := range r.Results {
-		fmt.Fprintf(w, "nabiz_check_status{check=%q} %d\n", c.Name, c.Status)
-	}
-	fmt.Fprintf(w, "nabiz_last_check_timestamp_seconds %d\n", r.Time.Unix())
+type Notifier struct {
+	u      string
+	format string
+	client *http.Client
 }
+
+func notifier(format, mode string) (Notifier, error) {
+	if !validPQMode(mode) {
+		return Notifier{}, errors.New("invalid PQ mode")
+	}
+	n := Notifier{format: format, client: pqHTTPClient(mode)}
+	n.u = os.Getenv("NABIZ_WEBHOOK_URL")
+	if n.u != "" {
+		u, e := url.Parse(n.u)
+		if e != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.Fragment != "" {
+			return n, errors.New("NABIZ_WEBHOOK_URL must be an HTTPS URL without credentials or fragment")
+		}
+	}
+	return n, nil
+}
+func (n Notifier) send(ctx context.Context, e Event) error {
+	if n.u == "" {
+		return nil
+	}
+	var body any = e
+	if n.format == "slack" {
+		body = map[string]string{"text": e.message()}
+	}
+	b, err := json.Marshal(body)
+	if err != nil {
+		return err
+	}
+	r, err := http.NewRequestWithContext(ctx, "POST", n.u, bytes.NewReader(b))
+	if err != nil {
+		return errors.New("webhook request creation failed")
+	}
+	r.Header.Set("Content-Type", "application/json")
+	resp, err := n.client.Do(r)
+	if err != nil {
+		if errors.Is(err, errPQRequired) {
+			return errPQRequired
+		}
+		return errors.New("webhook delivery failed (URL omitted)")
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("webhook HTTP status %d", resp.StatusCode)
+	}
+	return nil
+}
+
+// Cleanup is intentionally limited to archived systemd journals and only
+// attempted for the filesystem that contains /var/log/journal. Never rotate.
+func cleanup(ctx context.Context, m Metric) (string, error) {
+	if os.Geteuid() != 0 {
+		return "", errors.New("journal cleanup requires explicit root invocation")
+	}
+	p := strings.TrimPrefix(m.Name, "disk:")
+	var a, b syscall.Stat_t
+	if err := syscall.Stat(p, &a); err != nil {
+		return "", err
+	}
+	if err := syscall.Stat("/var/log/journal", &b); err != nil {
+		return "", err
+	}
+	if a.Dev != b.Dev {
+		return "", errors.New("journal directory is on another filesystem")
+	}
+	o, e := command(ctx, "journalctl", "--directory=/var/log/journal", "--vacuum-time=14d")
+	if e != nil {
+		return "", fmt.Errorf("journal vacuum failed: %w", e)
+	}
+	return o, nil
+}
+
+func run() int {
+	if len(os.Args) < 2 {
+		fmt.Fprintln(os.Stderr, "Usage: nabiz check|watch|pq|version [-config path] [-json]")
+		return 1
+	}
+	mode := os.Args[1]
+	if mode == "version" {
+		fmt.Println(version)
+		return 0
+	}
+	if mode != "check" && mode != "watch" && mode != "pq" {
+		fmt.Fprintln(os.Stderr, "unknown command")
+		return 1
+	}
+	fs := flag.NewFlagSet(mode, flag.ContinueOnError)
+	path := fs.String("config", "", "JSON config path")
+	asJSON := fs.Bool("json", false, "JSON output (check or pq)")
+	if fs.Parse(os.Args[2:]) != nil || fs.NArg() != 0 || mode == "watch" && *asJSON {
+		return 1
+	}
+	c, e := loadConfig(*path)
+	if e != nil {
+		log.Print(e)
+		return 1
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if mode == "pq" {
+		return runPQ(ctx, c.PQMode, *asJSON)
+	}
+	s := Sampler{c: c, nets: map[string]netSample{}}
+	host, e := os.Hostname()
+	if e != nil {
+		host = "unknown"
+	}
+	if mode == "check" { // two samples, no changes, no notifications
+		s.sample(ctx)
+		select {
+		case <-ctx.Done():
+			return 1
+		case <-time.After(time.Second):
+		}
+		metrics := s.sample(ctx)
+		code := 0
+		for _, m := range metrics {
+			if m.Fault != "" || m.Percent != nil && *m.Percent >= c.Warning {
+				code = 2
+			}
+			if !*asJSON {
+				fmt.Println((Event{host, "CHECK", m, time.Now()}).message())
+			}
+		}
+		if *asJSON {
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetIndent("", "  ")
+			if enc.Encode(metrics) != nil {
+				return 1
+			}
+		}
+		return code
+	}
+	n, e := notifier(c.WebhookFormat, c.PQMode)
+	if e != nil {
+		log.Print(e)
+		return 1
+	}
+	if n.u == "" {
+		log.Print("no webhook configured; alerts are local only")
+	}
+	if c.JournalCleanup && os.Geteuid() != 0 {
+		log.Print("journal_cleanup enabled but watch is not root; refusing to start")
+		return 1
+	}
+	t := Tracker{c: c, states: map[string]state{}, host: host}
+	lastCleanup := time.Time{}
+	pending := map[string]Event{}
+	emit := func(ev Event) {
+		log.Print(ev.message())
+		key := ev.Metric.Name
+		if ev.Level == "REMEDIATION" {
+			key += "/remediation"
+		}
+		pending[key] = ev
+	}
+	for {
+		for _, m := range s.sample(ctx) {
+			ev := t.observe(m, time.Now())
+			if ev != nil {
+				emit(*ev)
+				if c.JournalCleanup && ev.Level == "CRITICAL" && m.Percent != nil && strings.HasPrefix(m.Name, "disk:") && time.Since(lastCleanup) >= time.Hour {
+					lastCleanup = time.Now()
+					o, err := cleanup(ctx, m)
+					detail := "journal vacuum completed: " + o
+					for _, measured := range diskRead(strings.TrimPrefix(m.Name, "disk:")) {
+						if measured.Name == m.Name && measured.Percent != nil {
+							detail += fmt.Sprintf("; disk now %.1f%%", *measured.Percent)
+						}
+					}
+					if err != nil {
+						detail = "journal vacuum failed or skipped: " + err.Error()
+					}
+					emit(Event{host, "REMEDIATION", Metric{Name: m.Name, Detail: detail}, time.Now().UTC()})
+				}
+			}
+		} // bounded retry queue: latest health event and remediation per metric
+		// Limit delivery time per sampling cycle; keep unsent latest events.
+		deliveryCtx, cancelDelivery := context.WithTimeout(ctx, 10*time.Second)
+		for k, ev := range pending {
+			if deliveryCtx.Err() != nil {
+				break
+			}
+			if err := n.send(deliveryCtx, ev); err != nil {
+				log.Printf("notification retry pending: %v", err)
+			} else {
+				delete(pending, k)
+			}
+		}
+		cancelDelivery()
+		select {
+		case <-ctx.Done():
+			return 0
+		case <-time.After(time.Duration(c.IntervalSeconds) * time.Second):
+		}
+	}
+}
+func main() { os.Exit(run()) }

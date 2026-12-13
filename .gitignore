@@ -1,2 +1,4 @@
 /nabiz
-/bin/
+/dist/
+/webhook.env
+/config.json

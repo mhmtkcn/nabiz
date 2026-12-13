@@ -1,0 +1,16 @@
+{
+  "interval_seconds": 60,
+  "warning_percent": 80,
+  "critical_percent": 95,
+  "recovery_percent": 75,
+  "warning_samples": 3,
+  "reminder_seconds": 3600,
+  "disks": [
+    "/"
+  ],
+  "interfaces_mbps": {},
+  "services": [],
+  "webhook_format": "slack",
+  "journal_cleanup": false,
+  "pq_mode": "preferred"
+}

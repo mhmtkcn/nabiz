@@ -1,90 +1,66 @@
-# Nabız
+# NABIZ
 
-*Nabız* is Turkish for "pulse." It's a small, dependency-free health checker for Linux servers: one static binary that reads `/proc` and `/sys` and tells you, in about a second, whether a box is fine.
+**Keep your infrastructure alive.** Monitor. Protect. Recover.
 
-It does two jobs:
+*Nabız* means pulse in Turkish. Hekim is the physician; NABIZ watches the vital signs. An independent Linux health watchdog in Mehmet Akcin's Turkish infrastructure software family.
 
-- **One-shot check**: run it, read the result, use the exit code. It speaks the Nagios/Icinga exit-code convention, so it drops straight into existing monitoring.
-- **Daemon**: serve `/health` (JSON, returns 503 when critical) and `/metrics` (Prometheus text) for load balancers, uptime monitors and Grafana.
+Experimental v0.1.0-pq-dev (source preview; Go 1.27.5 CI validation required). Single Go binary, standard library only, no central server, no telemetry. Not a replacement for external monitoring.
 
-## What it checks
-
-| Check | Source | Default warn / crit |
-|---|---|---|
-| CPU busy | `/proc/stat`, sampled over 1s | 85% / 95% |
-| I/O wait | `/proc/stat` | 20% / 40% |
-| Load | `/proc/loadavg`, 5-min average **per core** | 1.5 / 3.0 |
-| Memory | `MemTotal − MemAvailable` | 85% / 95% |
-| Swap | `/proc/meminfo` (skipped if no swap) | 50% / 80% |
-| Disk space | every real mount, `df` math | 80% / 90% |
-| Inodes | every real mount | 80% / 90% |
-| Temperature | hottest of thermal zones + hwmon (skipped in VMs) | 80°C / 90°C |
-| File handles | `/proc/sys/fs/file-nr` | 80% / 90% |
-| Network links | physical interfaces: link state, error and drop counters | warn on link down |
-| Uptime | `/proc/uptime`: catches surprise reboots | warn under 10 min |
-
-A probe that can't be read shows as `UNKNOWN` instead of failing the whole run.
-
-## Install
+## Quick start
 
 ```sh
-git clone https://github.com/mhmtkcn/nabiz && cd nabiz
-make            # static binary, no cgo
-sudo make install
+go version # requires Go 1.27.5 or newer patched release
+go test ./...
+CGO_ENABLED=0 go build -trimpath -o nabiz ./cmd/nabiz
+./nabiz check
+./nabiz check -json
+./nabiz watch -config config.example.json
 ```
 
-Requires Go 1.24 or newer to build. The binary runs on any Linux (amd64, arm64; `make release` builds both).
+`check` samples twice, does not send alerts or change anything, exits 0 for no detected issue, 2 for a warning or fault, 1 for invocation/configuration failure. `watch` reports transitions to stderr (systemd journal when installed). SIGTERM stops the agent. Config uses JSON with defaults; unknown keys are rejected.
 
-## Use
+## What is checked
+
+CPU utilization averaged across CPUs; memory using MemAvailable; swap; disk utilization and inodes on configured paths; RX and TX bandwidth separately against manually configured Mbps; interface state; selected systemd units. A failed measurement is a critical fault rather than a healthy result. Unreported inode counters and absent swap are not applicable; unknown virtual interface state is informational. The first CPU and network samples warm up before reporting percentages. `check` uses a roughly one-second sample gap; `watch` uses the configured delay between cycles.
+
+Default thresholds: warning 80% for 3 consecutive observations, critical 95% on detection, recovery at 75%, reminders every hour. After critical, a reading between warning and critical is a warning. Thresholds are shared across percentage metrics. RX/TX values can exceed 100% if the configured capacity is wrong. Specify only intended disks, interfaces and services; use stable mount paths and verify mounts independently. For example, `"interfaces_mbps":{"eth0":10000}` monitors each direction of a 10 Gbps interface, and `"services":["nginx.service"]` checks nginx. Default is root filesystem only; no configured NIC or service checks.
+
+## Notifications
+
+Set `NABIZ_WEBHOOK_URL` to an administrator-controlled HTTPS webhook. `webhook_format` is `slack` (text payload) or `json` (structured event). No redirects; timeouts; secrets not logged. With no webhook, output is local only. Failed delivery retries the latest health event and latest remediation per metric on subsequent cycles, in memory; a restart loses that state. Local logs retain all emitted transitions subject to system log retention. Generic JSON is not a native Teams connector. The agent cannot alert if the host itself loses power or connectivity; use external heartbeat monitoring. Sampling can also be delayed by slow filesystem or service queries; avoid remote or unhealthy mounts. Not a hard real-time monitor.
+
+## Post-quantum transport
+
+`pq_mode` defaults to `preferred`. All modes require TLS 1.3 and normal certificate/hostname verification. The client explicitly offers X25519MLKEM768, SecP256r1MLKEM768 and SecP384r1MLKEM1024. `preferred` allows classical fallback with a local warning on security-state transitions; `strict` offers only these three hybrids and refuses non-hybrid handshakes before sending any HTTP payload; `compatible` permits classical TLS 1.3 silently while still offering hybrids. No TLS 1.2 fallback, redirects, insecure certificate bypass, session resumption or ambient HTTP proxy support. Strict delivery failures are retried under the existing bounded in-memory queue; do not rely on a single notification channel for availability. Local warnings remain available even when webhook delivery fails.
 
 ```sh
-nabiz                 # human-readable report
-nabiz -q              # only show problems
-nabiz -json           # machine-readable
-echo $?               # 0 OK · 1 WARN · 2 CRIT · 3 UNKNOWN
+export NABIZ_WEBHOOK_URL='https://your-configured-endpoint.example/webhook'
+./nabiz pq -config config.example.json
+./nabiz pq -config config.example.json -json
 ```
 
-```
-nabiz edge-mia-01 — WARN
-  OK      cpu                        12.4% busy
-  OK      load                       0.91 0.84 0.80 on 16 cores (0.05 per core, 5m)
-  OK      memory                     41.2% used, 37.6 GiB of 62.8 GiB available
-  WARN    disk:/var                  83.0% space used (xfs)
-  OK      temperature                hottest sensor coretemp/Package id 0 at 54.0°C (9 sensors)
-  OK      net:eno1                   up
-```
+The command establishes a fresh verified TLS handshake to the configured host and port, under the same configured policy, but sends no HTTP request and prints no URL or secret. It reports the actual negotiated group and certificate key/signature algorithms separately. A hybrid key exchange does not imply quantum-resistant certificate authentication or end-to-end protection beyond the webhook TLS terminator. It reports unknown on failure (including strict policy mismatch, trust failure or unreachable endpoint); it does not infer a classical-only server from a failed handshake. Exit 0: verified hybrid; 2: classical or unverified handshake; 1: missing/invalid configuration or output error. The probe does not verify HTTP delivery. The development source includes local TLS regression tests; build and execute them with Go 1.27.5 before deploying.
 
-Every threshold is a flag: `-cpu-warn`, `-cpu-crit`, `-mem-warn`, `-disk-crit`, `-temp-warn` and so on (`nabiz -h` lists them all). Setting a `-crit` to 0 turns that check's alerting off. Ignore mounts with `-skip-mounts /boot/efi,/snap/*`.
-
-### Daemon mode
+## Install as an unprivileged systemd service
 
 ```sh
-nabiz -listen 127.0.0.1:9711 -interval 15s
-curl -s localhost:9711/health     # JSON, HTTP 503 when CRIT
-curl -s localhost:9711/metrics    # Prometheus
+sudo install -m 0755 nabiz /usr/local/bin/nabiz
+sudo install -d -m 0755 /etc/nabiz
+sudo install -m 0644 config.example.json /etc/nabiz/config.json
+sudo install -m 0644 packaging/nabiz.service /etc/systemd/system/nabiz.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now nabiz
+journalctl -u nabiz -f
 ```
 
-Checks run on a timer, never per request, so a busy scraper can't make nabiz itself the CPU problem. A hardened systemd unit is in [`dist/nabiz.service`](dist/nabiz.service) (`sudo make install-service`).
+Optionally create `/etc/nabiz/webhook.env` as root, mode 0600, with `NABIZ_WEBHOOK_URL=https://...` and restart the service. Keep this secret out of Git. The systemd manager reads the environment file before launching the unprivileged agent.
 
-It binds to localhost by default for a reason: health data tells an attacker a lot about a box. If you expose it, put it behind TLS (below) and a firewall.
+## Remediation: deliberately off by default
 
-## Post-quantum readiness
+The only implemented action is optional `journal_cleanup`: when a disk becomes critical, attempt `journalctl --directory=/var/log/journal --vacuum-time=14d` on the filesystem hosting the persistent journal, at most once per hour per process and only on critical events/reminders. This may delete archived audit logs; review retention, security and compliance requirements first. Active journals are not rotated or removed. It checks whether the journal and target are on the same device, logs the outcome and attempts to remeasure disk usage. It never deletes arbitrary files, restarts services, kills processes, reboots or changes firewall rules. The supplied service is unprivileged and refuses to run with cleanup enabled. Root invocation is required for this experimental action; prefer read-only mode until cleanup is validated on a disposable VM. Do not weaken the supplied unit just to enable cleanup. A separate restricted remediation helper is a future improvement.
 
-**Partly ready.**
+## Roadmap (not implemented)
 
-- With `-tls-cert` and `-tls-key`, the daemon serves TLS 1.3 only and prefers the hybrid **X25519MLKEM768** key exchange (ML-KEM, FIPS 203), falling back to X25519 for older clients. Traffic recorded today can't be decrypted later by a quantum computer, as long as the client also supports ML-KEM (current Chrome, Firefox, curl with recent OpenSSL, Go 1.24+).
-- **Not yet post-quantum:** certificate signatures. Your certificate is whatever you give it (usually RSA or ECDSA). Post-quantum certificates (ML-DSA) aren't supported by Go's TLS stack or the public CAs yet; nabiz will follow when they are.
-- Without TLS (the default, localhost-only) there is no encryption at all, so nothing to be quantum-safe.
+SMART/NVMe, temperatures, GPU, packet errors/drops, disk growth forecasting, mount identity verification, HTTP checks, Prometheus, email/SNMP, external heartbeat, persistent notification state, separate privilege-limited remediation helper, Turkish/Spanish/Portuguese documentation. Test on actual distributions and production-like hosts before rollout.
 
-## Design choices
-
-- No dependencies outside the Go standard library. Nothing to audit but this repo.
-- No cgo, no root needed for the checks themselves.
-- Reads only; nabiz never writes to the system or runs shell commands.
-- Linux only, on purpose.
-
-## License
-
-BSD 3-Clause. See [LICENSE](LICENSE).
-
-Built by [Mehmet Akcin](https://mehmet.akcin.net).
+Apache-2.0. Provided as-is; no warranty.
