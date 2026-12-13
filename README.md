@@ -6,6 +6,11 @@
 
 Experimental v0.3.0-dev (CI and production validation required). Single Go binary, standard library only, no central server, no vendor telemetry; explicitly configured alert and heartbeat destinations only. Not a replacement for external monitoring.
 
+> **Before production use.** Use this software at your own risk. We
+> recommend testing each release in a staging environment that mirrors
+> production. In particular, verify alert delivery and test recovery actions
+> under simulated failures.
+
 ## Quick start
 
 ```sh
