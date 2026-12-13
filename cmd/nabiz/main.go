@@ -26,7 +26,7 @@ import (
 	"time"
 )
 
-const version = "0.1.0-pq-dev"
+const version = "0.2.0-dev"
 
 type Config struct {
 	IntervalSeconds int                `json:"interval_seconds"`
@@ -41,10 +41,14 @@ type Config struct {
 	WebhookFormat   string             `json:"webhook_format"`
 	JournalCleanup  bool               `json:"journal_cleanup"`
 	PQMode          string             `json:"pq_mode"`
+	StateDir string `json:"state_dir"`
+	ForecastHours int `json:"forecast_hours"`
+	RequiredMounts []string `json:"require_mounts"`
+	CleanupDryRun bool `json:"cleanup_dry_run"`
 }
 
 func defaults() Config {
-	return Config{60, 80, 95, 75, 3, 3600, []string{"/"}, map[string]float64{}, nil, "slack", false, "preferred"}
+	return Config{IntervalSeconds:60, Warning:80, Critical:95, Recovery:75, WarningSamples:3, ReminderSeconds:3600, Disks:[]string{"/"}, Interfaces:map[string]float64{}, WebhookFormat:"slack", PQMode:"preferred", ForecastHours:24, CleanupDryRun:true}
 }
 func loadConfig(path string) (Config, error) {
 	c := defaults()
@@ -80,6 +84,9 @@ func loadConfig(path string) (Config, error) {
 		}
 		seen[p] = true
 	}
+	if c.ForecastHours < 0 || c.ForecastHours > 168 {return c, errors.New("forecast_hours must be 0 through 168")}
+	if c.StateDir != "" && (!filepath.IsAbs(c.StateDir) || filepath.Clean(c.StateDir)!=c.StateDir) {return c,errors.New("invalid state_dir")}
+	for _,p:=range c.RequiredMounts {if !seen[p]{return c,errors.New("require_mounts must be included in disks")}}
 	for n, v := range c.Interfaces {
 		if n == "" || n == "." || n == ".." || strings.ContainsAny(n, "/\\\x00\n\r") || v <= 0 || math.IsNaN(v) || math.IsInf(v, 0) {
 			return c, errors.New("invalid interface or bandwidth")
@@ -98,6 +105,8 @@ type Metric struct {
 	Percent *float64 `json:"percent,omitempty"`
 	Fault   string   `json:"fault,omitempty"`
 	Detail  string   `json:"detail,omitempty"`
+	Advisory string `json:"advisory,omitempty"`
+	AdvisoryDetail string `json:"advisory_detail,omitempty"`
 }
 
 func pct(n string, v float64) Metric { return Metric{Name: n, Percent: &v} }
@@ -236,6 +245,7 @@ type Sampler struct {
 	prev  cpu
 	cpuOK bool
 	nets  map[string]netSample
+	links map[string]linkCounters
 }
 
 func (s *Sampler) sample(ctx context.Context) []Metric {
@@ -259,7 +269,19 @@ func (s *Sampler) sample(ctx context.Context) []Metric {
 		s.cpuOK = true
 	}
 	out = append(out, memoryRead()...)
+	out = append(out, pressureMetrics()...)
 	for _, p := range s.c.Disks {
+		missing:=false
+		for _,required:=range s.c.RequiredMounts {
+			if p==required {
+				ok,e:=mountPresent(p)
+				if e!=nil||!ok {missing=true}
+			}
+		}
+		if missing {
+			out=append(out,fault("disk:"+p,errors.New("required mount not confirmed")),fault("inodes:"+p,errors.New("required mount not confirmed")))
+			continue
+		}
 		out = append(out, diskRead(p)...)
 	}
 	keys := make([]string, 0, len(s.c.Interfaces))
@@ -267,7 +289,16 @@ func (s *Sampler) sample(ctx context.Context) []Metric {
 		keys = append(keys, n)
 	}
 	sort.Strings(keys)
+	if s.links==nil{s.links=map[string]linkCounters{}}
 	for _, n := range keys {
+		counters,e:=readLinkCounters(n)
+		if e!=nil {
+			delete(s.links,n)
+			out=append(out,Metric{Name:"net:"+n+":counters",Detail:"network errors/drops unavailable"})
+		}else{
+			out=append(out,linkIssues(n,s.links[n],counters)...)
+			s.links[n]=counters
+		}
 		link := "link:" + n
 		b, e := os.ReadFile(filepath.Join("/sys/class/net", n, "operstate"))
 		if e != nil {
@@ -341,6 +372,9 @@ func (t *Tracker) observe(m Metric, now time.Time) *Event {
 	case m.Fault != "":
 		next = "CRITICAL"
 		s.samples = 0
+	case m.Advisory != "":
+		next="WARNING"
+		s.samples=0
 	case m.Percent == nil:
 		if m.Detail == "up" || m.Detail == "active" {
 			next = "OK"
@@ -387,6 +421,8 @@ func (e Event) message() string {
 	if m.Percent != nil {
 		v = fmt.Sprintf("%.1f%%", *m.Percent)
 	}
+	if m.Advisory!="" {v=m.Advisory}
+	if m.AdvisoryDetail!="" {v+="; "+m.AdvisoryDetail}
 	if m.Fault != "" {
 		v = m.Fault
 	}
@@ -470,7 +506,7 @@ func cleanup(ctx context.Context, m Metric) (string, error) {
 
 func run() int {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "Usage: nabiz check|watch|pq|version [-config path] [-json]")
+		fmt.Fprintln(os.Stderr, "Usage: nabiz check|doctor|watch|pq|version [-config path] [-json]")
 		return 1
 	}
 	mode := os.Args[1]
@@ -478,7 +514,7 @@ func run() int {
 		fmt.Println(version)
 		return 0
 	}
-	if mode != "check" && mode != "watch" && mode != "pq" {
+	if mode != "check" && mode != "doctor" && mode != "watch" && mode != "pq" {
 		fmt.Fprintln(os.Stderr, "unknown command")
 		return 1
 	}
@@ -503,7 +539,7 @@ func run() int {
 	if e != nil {
 		host = "unknown"
 	}
-	if mode == "check" { // two samples, no changes, no notifications
+	if mode == "check" || mode == "doctor" { // two samples, no changes, no notifications
 		s.sample(ctx)
 		select {
 		case <-ctx.Done():
@@ -513,19 +549,25 @@ func run() int {
 		metrics := s.sample(ctx)
 		code := 0
 		for _, m := range metrics {
-			if m.Fault != "" || m.Percent != nil && *m.Percent >= c.Warning {
+			if m.Fault != "" || m.Advisory!="" || m.Percent != nil && *m.Percent >= c.Warning {
 				code = 2
 			}
 			if !*asJSON {
 				fmt.Println((Event{host, "CHECK", m, time.Now()}).message())
 			}
 		}
+		var report any=metrics
+		if mode=="doctor" {
+			p:=topMemory()
+			if *asJSON {report=struct{Metrics []Metric `json:"metrics"`; TopRSS []Process `json:"top_rss"`}{metrics,p}} else {
+				fmt.Println("Largest visible process RSS (not proof of causation):")
+				for _,v:=range p{fmt.Printf("  PID %d %-16s %d KiB\n",v.PID,v.Name,v.RSSKiB)}
+			}
+		}
 		if *asJSON {
 			enc := json.NewEncoder(os.Stdout)
 			enc.SetIndent("", "  ")
-			if enc.Encode(metrics) != nil {
-				return 1
-			}
+			if enc.Encode(report) != nil {return 1}
 		}
 		return code
 	}
@@ -537,53 +579,69 @@ func run() int {
 	if n.u == "" {
 		log.Print("no webhook configured; alerts are local only")
 	}
-	if c.JournalCleanup && os.Geteuid() != 0 {
-		log.Print("journal_cleanup enabled but watch is not root; refusing to start")
+	if c.StateDir==""{c.StateDir=os.Getenv("STATE_DIRECTORY")}
+	if c.JournalCleanup && !c.CleanupDryRun && (os.Geteuid()!=0 || c.StateDir=="") {
+		log.Print("actual journal cleanup requires explicit root invocation and a private persistent state directory")
 		return 1
 	}
+	spool,e:=openSpool(c.StateDir,n.u)
+	if e!=nil{log.Printf("cannot open state: %v",e);return 1}
+	defer spool.close()
+	if c.StateDir==""{log.Print("state is in memory; restart loses undelivered alerts and cooldown")}
 	t := Tracker{c: c, states: map[string]state{}, host: host}
-	lastCleanup := time.Time{}
-	pending := map[string]Event{}
+	forecast:=Forecast{}
+	persist:=func()bool{if err:=spool.save();err!=nil{log.Printf("state persistence failed: %v",err);return false};return true}
 	emit := func(ev Event) {
 		log.Print(ev.message())
-		key := ev.Metric.Name
-		if ev.Level == "REMEDIATION" {
-			key += "/remediation"
+		if n.u!="" {
+			if spool.enqueue(ev){log.Print("notification queue full; oldest undelivered event dropped")}
+			persist()
 		}
-		pending[key] = ev
 	}
 	for {
-		for _, m := range s.sample(ctx) {
-			ev := t.observe(m, time.Now())
-			if ev != nil {
-				emit(*ev)
-				if c.JournalCleanup && ev.Level == "CRITICAL" && m.Percent != nil && strings.HasPrefix(m.Name, "disk:") && time.Since(lastCleanup) >= time.Hour {
-					lastCleanup = time.Now()
-					o, err := cleanup(ctx, m)
-					detail := "journal vacuum completed: " + o
-					for _, measured := range diskRead(strings.TrimPrefix(m.Name, "disk:")) {
-						if measured.Name == m.Name && measured.Percent != nil {
-							detail += fmt.Sprintf("; disk now %.1f%%", *measured.Percent)
-						}
-					}
-					if err != nil {
-						detail = "journal vacuum failed or skipped: " + err.Error()
-					}
-					emit(Event{host, "REMEDIATION", Metric{Name: m.Name, Detail: detail}, time.Now().UTC()})
+		metrics:=s.sample(ctx)
+		if c.ForecastHours>0 {
+			for _,m:=range metrics{
+				if strings.HasPrefix(m.Name,"disk:")||strings.HasPrefix(m.Name,"inodes:"){
+					path:=strings.SplitN(m.Name,":",2)[1]
+					id:=""
+					if m.Fault==""{id=diskIdentity(path)}
+					metrics=append(metrics,forecast.observe(m,time.Now(),c.ForecastHours,id))
 				}
 			}
-		} // bounded retry queue: latest health event and remediation per metric
-		// Limit delivery time per sampling cycle; keep unsent latest events.
-		deliveryCtx, cancelDelivery := context.WithTimeout(ctx, 10*time.Second)
-		for k, ev := range pending {
-			if deliveryCtx.Err() != nil {
-				break
+		}
+		for _, m := range metrics {
+			ev := t.observe(m, time.Now())
+			if ev == nil {continue}
+			emit(*ev)
+			if c.JournalCleanup && ev.Level=="CRITICAL" && m.Percent!=nil && strings.HasPrefix(m.Name,"disk:") && time.Since(spool.data.LastCleanup)>=time.Hour{
+				spool.data.LastCleanup=time.Now()
+				detail:="dry run: would evaluate archived systemd journal cleanup; no files changed"
+				if !c.CleanupDryRun{
+					detail="cleanup skipped: cooldown could not be saved"
+					if persist(){
+						path:=strings.TrimPrefix(m.Name,"disk:")
+						eligible:=true
+						for _,required:=range c.RequiredMounts{if required==path {ok,e:=mountPresent(path);eligible=e==nil&&ok}}
+						fresh:=diskRead(path)[0]
+						if eligible && fresh.Percent!=nil && *fresh.Percent>=c.Critical{
+							o,err:=cleanup(ctx,fresh)
+							detail="journal vacuum completed: "+o
+							if err!=nil{detail="journal vacuum failed or skipped: "+err.Error()}
+							for _,measured:=range diskRead(path){if measured.Name==m.Name && measured.Percent!=nil{detail+=fmt.Sprintf("; disk now %.1f%%",*measured.Percent)}}
+						}else{detail="cleanup skipped: critical disk usage or required mount not confirmed"}
+					}
+				}
+				persist()
+				emit(Event{host,"REMEDIATION",Metric{Name:m.Name,Detail:detail},time.Now().UTC()})
 			}
-			if err := n.send(deliveryCtx, ev); err != nil {
-				log.Printf("notification retry pending: %v", err)
-			} else {
-				delete(pending, k)
-			}
+		}
+		// FIFO at-least-once delivery. Stop on first failure to preserve ordering.
+		deliveryCtx,cancelDelivery:=context.WithTimeout(ctx,10*time.Second)
+		for len(spool.data.Pending)>0 && deliveryCtx.Err()==nil {
+			if err:=n.send(deliveryCtx,spool.data.Pending[0]);err!=nil{log.Printf("notification retry pending: %v",err);break}
+			spool.ack()
+			if !persist(){break}
 		}
 		cancelDelivery()
 		select {

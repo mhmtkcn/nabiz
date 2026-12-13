@@ -12,5 +12,9 @@
   "services": [],
   "webhook_format": "slack",
   "journal_cleanup": false,
-  "pq_mode": "preferred"
+  "pq_mode": "preferred",
+  "forecast_hours": 24,
+  "require_mounts": [],
+  "state_dir": "",
+  "cleanup_dry_run": true
 }
