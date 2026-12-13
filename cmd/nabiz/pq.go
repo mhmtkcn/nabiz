@@ -60,7 +60,8 @@ func pqTLSConfig(mode string, observe func(tls.ConnectionState)) *tls.Config {
 
 // Direct TLS avoids ambient proxy settings and keeps diagnostics identical
 // to delivery. Log classical fallback on transition, never endpoint secrets.
-func pqHTTPClient(mode string) *http.Client {
+func pqHTTPClient(mode string) *http.Client {return pqHTTPClientObserved(mode,nil)}
+func pqHTTPClientObserved(mode string,observe func(string)) *http.Client {
 	var mu sync.Mutex
 	last := ""
 	cfg := pqTLSConfig(mode, func(s tls.ConnectionState) {
@@ -83,6 +84,7 @@ func pqHTTPClient(mode string) *http.Client {
 		} else if last != "" {
 			log.Printf("NABIZ PQ RECOVERED: hybrid key exchange (%s)", s.CurveID.String())
 		}
+		if observe!=nil && (status!="hybrid"||last!=""){observe(status)}
 		last = status
 	})
 	transport := &http.Transport{

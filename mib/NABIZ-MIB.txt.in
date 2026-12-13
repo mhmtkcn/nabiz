@@ -1,0 +1,118 @@
+NABIZ-MIB DEFINITIONS ::= BEGIN
+
+IMPORTS
+    MODULE-IDENTITY, OBJECT-TYPE, NOTIFICATION-TYPE, enterprises
+        FROM SNMPv2-SMI;
+
+nabiz MODULE-IDENTITY
+    LAST-UPDATED "202612130000Z"
+    ORGANIZATION "NABIZ"
+    CONTACT-INFO "https://github.com/mhmtkcn/nabiz"
+    DESCRIPTION "NABIZ notification schema. Render with an administrator-assigned enterprise number and subidentifier before loading."
+    ::= { enterprises @PEN@ @SUBID@ }
+
+nabizNotifications OBJECT IDENTIFIER ::= { nabiz 0 }
+nabizObjects OBJECT IDENTIFIER ::= { nabiz 1 }
+
+nabizHost OBJECT-TYPE
+    SYNTAX OCTET STRING (SIZE (0..255))
+    MAX-ACCESS accessible-for-notify
+    STATUS current
+    DESCRIPTION "Host associated with the notification."
+    ::= { nabizObjects 1 }
+
+nabizMetric OBJECT-TYPE
+    SYNTAX OCTET STRING (SIZE (0..255))
+    MAX-ACCESS accessible-for-notify
+    STATUS current
+    DESCRIPTION "Metric associated with the notification."
+    ::= { nabizObjects 2 }
+
+nabizLevel OBJECT-TYPE
+    SYNTAX OCTET STRING (SIZE (0..255))
+    MAX-ACCESS accessible-for-notify
+    STATUS current
+    DESCRIPTION "Level associated with the notification."
+    ::= { nabizObjects 3 }
+
+nabizMessage OBJECT-TYPE
+    SYNTAX OCTET STRING (SIZE (0..1000))
+    MAX-ACCESS accessible-for-notify
+    STATUS current
+    DESCRIPTION "Message associated with the notification."
+    ::= { nabizObjects 4 }
+
+nabizTimestamp OBJECT-TYPE
+    SYNTAX OCTET STRING (SIZE (0..255))
+    MAX-ACCESS accessible-for-notify
+    STATUS current
+    DESCRIPTION "Timestamp associated with the notification."
+    ::= { nabizObjects 5 }
+
+nabizResourceWarning NOTIFICATION-TYPE
+    OBJECTS { nabizHost, nabizMetric, nabizLevel, nabizMessage, nabizTimestamp }
+    STATUS current
+    DESCRIPTION "ResourceWarning."
+    ::= { nabizNotifications 1 }
+
+nabizResourceCritical NOTIFICATION-TYPE
+    OBJECTS { nabizHost, nabizMetric, nabizLevel, nabizMessage, nabizTimestamp }
+    STATUS current
+    DESCRIPTION "ResourceCritical."
+    ::= { nabizNotifications 2 }
+
+nabizResourceRecovered NOTIFICATION-TYPE
+    OBJECTS { nabizHost, nabizMetric, nabizLevel, nabizMessage, nabizTimestamp }
+    STATUS current
+    DESCRIPTION "ResourceRecovered."
+    ::= { nabizNotifications 3 }
+
+nabizExhaustionPredicted NOTIFICATION-TYPE
+    OBJECTS { nabizHost, nabizMetric, nabizLevel, nabizMessage, nabizTimestamp }
+    STATUS current
+    DESCRIPTION "ExhaustionPredicted."
+    ::= { nabizNotifications 4 }
+
+nabizHardwareFailure NOTIFICATION-TYPE
+    OBJECTS { nabizHost, nabizMetric, nabizLevel, nabizMessage, nabizTimestamp }
+    STATUS current
+    DESCRIPTION "HardwareFailure."
+    ::= { nabizNotifications 5 }
+
+nabizRemediationSucceeded NOTIFICATION-TYPE
+    OBJECTS { nabizHost, nabizMetric, nabizLevel, nabizMessage, nabizTimestamp }
+    STATUS current
+    DESCRIPTION "RemediationSucceeded."
+    ::= { nabizNotifications 6 }
+
+nabizRemediationFailed NOTIFICATION-TYPE
+    OBJECTS { nabizHost, nabizMetric, nabizLevel, nabizMessage, nabizTimestamp }
+    STATUS current
+    DESCRIPTION "RemediationFailed."
+    ::= { nabizNotifications 7 }
+
+nabizRemediationNotice NOTIFICATION-TYPE
+    OBJECTS { nabizHost, nabizMetric, nabizLevel, nabizMessage, nabizTimestamp }
+    STATUS current
+    DESCRIPTION "RemediationNotice."
+    ::= { nabizNotifications 8 }
+
+nabizTest NOTIFICATION-TYPE
+    OBJECTS { nabizHost, nabizMetric, nabizLevel, nabizMessage, nabizTimestamp }
+    STATUS current
+    DESCRIPTION "Test."
+    ::= { nabizNotifications 9 }
+
+nabizPQDowngrade NOTIFICATION-TYPE
+    OBJECTS { nabizHost, nabizMetric, nabizLevel, nabizMessage, nabizTimestamp }
+    STATUS current
+    DESCRIPTION "PQDowngrade."
+    ::= { nabizNotifications 10 }
+
+nabizRemediationStarted NOTIFICATION-TYPE
+    OBJECTS { nabizHost, nabizMetric, nabizLevel, nabizMessage, nabizTimestamp }
+    STATUS current
+    DESCRIPTION "RemediationStarted; reserved for a future start event; not emitted."
+    ::= { nabizNotifications 11 }
+
+END
