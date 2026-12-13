@@ -1,0 +1,28 @@
+[Unit]
+Description=NABIZ isolated archived-journal remediation
+ConditionPathExists=/etc/nabiz/remediation.json
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/nabiz remediate
+User=root
+Group=root
+NoNewPrivileges=yes
+PrivateNetwork=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictSUIDSGID=yes
+ReadWritePaths=-/var/log/journal
+StateDirectory=nabiz-remediation
+StateDirectoryMode=0700
+RuntimeDirectory=nabiz-remediation
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+UMask=0077
+TimeoutStartSec=30s

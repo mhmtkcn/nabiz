@@ -1,0 +1,11 @@
+[Unit]
+Description=NABIZ independent remediation check
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=5min
+AccuracySec=30s
+Unit=nabiz-remediate.service
+
+[Install]
+WantedBy=timers.target
