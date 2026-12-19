@@ -150,3 +150,7 @@ SNMP defaults to acknowledged informs. Optional NABIZ_SNMP_MODE=trap uses fire-a
 P0/P1 and notification source implementations are experimental until validated. Next: production-like VM and hardware tests, persistent incident state, configurable per-device thermal limits, richer SMART/EDAC deltas, HTTP service checks, and DNS/NTP/BGP specialization. Post-quantum release signatures remain future work.
 
 Apache-2.0. Provided as-is; no warranty.
+
+## Project information
+
+Project overview: [Nabız](https://mehmet.akcin.net/tools/nabiz/), an open-source project by [Mehmet Akcin](https://mehmet.akcin.net/).
