@@ -16,3 +16,12 @@ jobs:
       - run: go test -race ./...
       - run: CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o /tmp/nabiz-amd64 ./cmd/nabiz
       - run: CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o /tmp/nabiz-arm64 ./cmd/nabiz
+      - name: Verify packaged systemd units without starting services
+        run: |
+          set -eu
+          unitdir=$(mktemp -d)
+          trap 'rm -rf "$unitdir"' EXIT
+          for unit in nabiz.service nabiz-remediate.service nabiz-remediate.timer; do
+            sed 's|/usr/local/bin/nabiz|/tmp/nabiz-amd64|g' "packaging/$unit" > "$unitdir/$unit"
+          done
+          systemd-analyze verify --man=no "$unitdir/nabiz.service" "$unitdir/nabiz-remediate.service" "$unitdir/nabiz-remediate.timer"
